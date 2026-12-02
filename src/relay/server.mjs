@@ -515,10 +515,11 @@ async function replayJournal(session) {
   }
 }
 
+// A journal with content. An empty file is what a create whose first append failed
+// leaves behind; it holds no session, so its id may be registered again.
 async function journalExists(journalPath) {
   try {
-    await stat(journalPath);
-    return true;
+    return (await stat(journalPath)).size > 0;
   } catch (error) {
     if (error?.code === "ENOENT") return false;
     throw error;
@@ -535,6 +536,7 @@ async function loadExistingSessions(stateDir, sessions, appendJournal, { retenti
     }
     throw error;
   }
+  const journals = [];
   for (const entry of entries) {
     if (!entry.isFile() || !entry.name.endsWith(JOURNAL_SUFFIX)) {
       continue;
@@ -544,9 +546,21 @@ async function loadExistingSessions(stateDir, sessions, appendJournal, { retenti
       continue;
     }
     const journalPath = join(stateDir, entry.name);
-    // Retention: a journal idle longer than retentionMs is left on disk, unread.
-    const { mtimeMs } = await stat(journalPath);
-    if (retentionMs !== undefined && nowMs - mtimeMs > retentionMs) {
+    let mtimeMs;
+    try {
+      ({ mtimeMs } = await stat(journalPath));
+    } catch (error) {
+      // Removed between readdir and stat: nothing to load.
+      if (error?.code === "ENOENT") continue;
+      throw error;
+    }
+    journals.push({ sessionId, journalPath, mtimeMs });
+  }
+  // Retention: a journal idle longer than retentionMs is left on disk, unread, except
+  // the newest one, so "current" still answers after a quiet spell and a restart.
+  const newestMtimeMs = Math.max(-Infinity, ...journals.map((journal) => journal.mtimeMs));
+  for (const { sessionId, journalPath, mtimeMs } of journals) {
+    if (retentionMs !== undefined && nowMs - mtimeMs > retentionMs && mtimeMs !== newestMtimeMs) {
       continue;
     }
     const session = createSessionState(sessionId, journalPath, appendJournal);
