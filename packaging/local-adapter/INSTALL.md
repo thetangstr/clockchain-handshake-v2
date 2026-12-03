@@ -13,9 +13,9 @@ call (`authorize_local_action`) instead of a download-and-execute fallback.
 > **Coordinator endpoint:** the hosted edge serves the current build's handshake
 > surface (helper 2.1.8 as of December 2026) at both
 > `https://mcp.clockchain.network/handshake/mcp` and
-> `https://mcp.clockchain.network/next/handshake/mcp`; the old 2.1.6 ACM4 demo
-> instance is under `/acm4/`. Published adapters ≥ 2.1.9 default to the `/next`
-> URL, and either URL works, so no configuration is needed.
+> `https://mcp.clockchain.network/next/handshake/mcp`. Published adapters ≥ 2.1.9
+> default to the `/next` URL. Both URLs work without extra configuration.
+> The former `/acm4/` demo service has been retired.
 > `CLOCKCHAIN_LOCAL_ADAPTER_ENDPOINT` remains available as an override for
 > custom endpoints on every release.
 
