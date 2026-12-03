@@ -19,7 +19,7 @@ local action becomes a single zero-input MCP tool call.
 Use Node.js 24.x. In an operator-controlled install directory, select the exact package once:
 
 ```sh
-npm install --package-lock-only --save-exact --ignore-scripts @d4d.group/local-adapter@2.1.11
+npm install --package-lock-only --save-exact --ignore-scripts @d4d.group/local-adapter@2.1.12
 ```
 
 Review the lockfile's package version and SHA-512 integrity against the approved release and retain that lockfile. Install with `npm ci --ignore-scripts` and configure your client to run `/absolute/install/node_modules/.bin/clockchain-local-adapter`. Use this adapter for every Handshake call.

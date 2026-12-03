@@ -15,7 +15,7 @@ plain MCP tool call — no shell commands, no runtime downloads, no `eval`.
 
 ## Install
 
-Use the exact reviewed release `@d4d.group/local-adapter@2.1.11`, retain the package lock and install with `npm ci --ignore-scripts`. Set `CLOCKCHAIN_APPROVED_TERMS_FILE` independently for each role. The [installation guide](../packaging/local-adapter/INSTALL.md) includes the approval format and MCP configuration.
+Use the exact reviewed release `@d4d.group/local-adapter@2.1.12`, retain the package lock and install with `npm ci --ignore-scripts`. Set `CLOCKCHAIN_APPROVED_TERMS_FILE` independently for each role. The [installation guide](../packaging/local-adapter/INSTALL.md) includes the approval format and MCP configuration.
 
 ## What `authorize_local_action` does
 

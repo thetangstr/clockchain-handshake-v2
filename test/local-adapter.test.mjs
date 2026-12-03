@@ -954,9 +954,34 @@ test("publishing guide installs a reviewed adapter from an integrity-locked proj
   const { readFile } = await import("node:fs/promises");
   for (const file of ["packaging/local-adapter/INSTALL.md","docs/local-adapter.md","docs/local-adapter-getting-started.md"]) {
     const guide = await readFile(new URL("../" + file, import.meta.url), "utf8");
-    assert.match(guide, /@d4d\.group\/local-adapter@2\.1\.11/);
+    assert.match(guide, /@d4d\.group\/local-adapter@2\.1\.12/);
     assert.match(guide, /npm ci --ignore-scripts/);
     assert.match(guide, /CLOCKCHAIN_APPROVED_TERMS_FILE/);
     assert.doesNotMatch(guide, /@d4d\.group\/local-adapter@latest|npx -y @d4d\.group\/local-adapter/);
   }
 });
+
+for (const failure of ["preview-rpc", "preview-tool", "claim-rpc", "claim-tool", "claim-success-echo"]) {
+  test(`operator invitation remains private on ${failure}`, async (t) => {
+    const fetchImpl = upstreamResult((request) => {
+      const preview = request.params.name === "agent_handshake_status";
+      const verified = { sessionId: SESSION, terms: approvedTerms, invitationExpiresAtMs: String(Date.now() + 60000) };
+      if (preview && failure.startsWith("claim")) return rpcResult(verified);
+      if (failure.endsWith("tool")) return { isError: true, content: [{ type: "text", text: INVITATION_A }] };
+      return rpcResult({ ...verified, diagnostics: INVITATION_A });
+    });
+    const upstream = async (url, init) => {
+      const request = JSON.parse(init.body);
+      if ((failure === "preview-rpc" && request.params.name === "agent_handshake_status") ||
+          (failure === "claim-rpc" && request.params.name === ACCEPT_INVITATION)) {
+        return fakeResponse({ jsonrpc: "2.0", id: request.id, error: { code: -32602, message: "remote", data: INVITATION_A } });
+      }
+      return fetchImpl(url, init);
+    };
+    const { server } = await configuredAdapter(t, "responder", upstream, async () => {}, INVITATION_A);
+    const response = await call(server, 1, ACCEPT_INVITATION, { invitation: "operator-supplied" });
+    assert.ok(!JSON.stringify(response).includes(INVITATION_A), "operator file bytes reached the model");
+    assert.equal(response.result.isError, true);
+    assert.equal(server.pendingCount(), 0);
+  });
+}
