@@ -6,7 +6,7 @@ import { parseArgs } from "node:util";
 import { createRelayServer } from "../src/relay/server.mjs";
 
 function usage() {
-  return "Usage: relay.mjs [--host 127.0.0.1] [--port 8787] [--state ./relay-state]";
+  return "Usage: relay.mjs [--host 127.0.0.1] [--port 8787] [--state ./relay-state] [--retention-days 14 (0 keeps every session in memory)]";
 }
 
 async function main(argv) {
@@ -18,6 +18,7 @@ async function main(argv) {
         host: { type: "string", default: "127.0.0.1" },
         port: { type: "string", default: "8787" },
         state: { type: "string", default: "./relay-state" },
+        "retention-days": { type: "string", default: "14" },
         help: { type: "boolean", default: false },
       },
     }));
@@ -39,7 +40,18 @@ async function main(argv) {
     return;
   }
 
-  const server = await createRelayServer({ stateDir: values.state });
+  // Sessions idle longer than this are not loaded at start and leave memory while
+  // running; their journals stay on disk. Without it the relay grows until it is killed.
+  const retentionDays = Number(values["retention-days"]);
+  if (!Number.isFinite(retentionDays) || retentionDays < 0) {
+    process.stderr.write(`Invalid --retention-days: ${values["retention-days"]}\n`);
+    process.exitCode = 1;
+    return;
+  }
+  const server = await createRelayServer({
+    stateDir: values.state,
+    ...(retentionDays > 0 ? { retentionMs: retentionDays * 24 * 60 * 60 * 1000 } : {}),
+  });
 
   await new Promise((resolve, reject) => {
     server.once("error", reject);

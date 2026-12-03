@@ -35,6 +35,7 @@ import {
   mkdir,
   readFile,
   readdir,
+  stat,
 } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -313,6 +314,10 @@ function createSessionState(sessionId, journalPath, appendJournal) {
     waiters: new Set(),
     // Tail of this session's mutation queue; see withSessionLock.
     lock: Promise.resolve(),
+    // Mutations queued or running; a session with any is never swept.
+    inFlight: 0,
+    // Last request that named this session (journal mtime after a restart).
+    lastActivityAtMs: 0,
   };
 }
 
@@ -510,7 +515,18 @@ async function replayJournal(session) {
   }
 }
 
-async function loadExistingSessions(stateDir, sessions, appendJournal) {
+// A journal with content. An empty file is what a create whose first append failed
+// leaves behind; it holds no session, so its id may be registered again.
+async function journalExists(journalPath) {
+  try {
+    return (await stat(journalPath)).size > 0;
+  } catch (error) {
+    if (error?.code === "ENOENT") return false;
+    throw error;
+  }
+}
+
+async function loadExistingSessions(stateDir, sessions, appendJournal, { retentionMs, nowMs }) {
   let entries;
   try {
     entries = await readdir(stateDir, { withFileTypes: true });
@@ -520,6 +536,7 @@ async function loadExistingSessions(stateDir, sessions, appendJournal) {
     }
     throw error;
   }
+  const journals = [];
   for (const entry of entries) {
     if (!entry.isFile() || !entry.name.endsWith(JOURNAL_SUFFIX)) {
       continue;
@@ -528,11 +545,26 @@ async function loadExistingSessions(stateDir, sessions, appendJournal) {
     if (!SESSION_ID_PATTERN.test(sessionId)) {
       continue;
     }
-    const session = createSessionState(
-      sessionId,
-      join(stateDir, entry.name),
-      appendJournal,
-    );
+    const journalPath = join(stateDir, entry.name);
+    let mtimeMs;
+    try {
+      ({ mtimeMs } = await stat(journalPath));
+    } catch (error) {
+      // Removed between readdir and stat: nothing to load.
+      if (error?.code === "ENOENT") continue;
+      throw error;
+    }
+    journals.push({ sessionId, journalPath, mtimeMs });
+  }
+  // Retention: a journal idle longer than retentionMs is left on disk, unread, except
+  // the newest one, so "current" still answers after a quiet spell and a restart.
+  const newestMtimeMs = Math.max(-Infinity, ...journals.map((journal) => journal.mtimeMs));
+  for (const { sessionId, journalPath, mtimeMs } of journals) {
+    if (retentionMs !== undefined && nowMs - mtimeMs > retentionMs && mtimeMs !== newestMtimeMs) {
+      continue;
+    }
+    const session = createSessionState(sessionId, journalPath, appendJournal);
+    session.lastActivityAtMs = mtimeMs;
     await replayJournal(session);
     sessions.set(sessionId, session);
   }
@@ -567,12 +599,36 @@ function appendJournalLine(session, record) {
 // Request bodies are read and validated before entering the queue, so a slow
 // client cannot hold the session hostage while it trickles bytes in.
 function withSessionLock(session, fn) {
+  session.inFlight += 1;
   const run = session.lock.then(fn);
   session.lock = run.then(
     () => undefined,
     () => undefined,
   );
+  run.then(
+    () => { session.inFlight -= 1; },
+    () => { session.inFlight -= 1; },
+  );
   return run;
+}
+
+// Retention sweep (opt-in through retentionMs). Drops sessions idle longer than the
+// retention from memory, at most once per interval. Never the current session, nor
+// one with a waiting long-poll or a queued mutation. Journals stay on disk, and
+// handleCreateSession refuses an id whose journal exists, so a swept id cannot be
+// registered again.
+const MAX_SWEEP_INTERVAL_MS = 60 * 60 * 1000;
+
+function sweepIdleSessions(relay) {
+  if (relay.retentionMs === undefined) return;
+  const nowMs = relay.now();
+  if (nowMs - relay.lastSweepAtMs < Math.min(relay.retentionMs, MAX_SWEEP_INTERVAL_MS)) return;
+  relay.lastSweepAtMs = nowMs;
+  const current = newestPublishedSession(relay.sessions);
+  for (const [sessionId, session] of relay.sessions) {
+    if (session === current || session.waiters.size > 0 || session.inFlight > 0) continue;
+    if (nowMs - session.lastActivityAtMs > relay.retentionMs) relay.sessions.delete(sessionId);
+  }
 }
 
 function messagesAfter(session, afterSeq) {
@@ -644,6 +700,7 @@ async function handleCreateSession(
   pendingSessionIds,
   stateDir,
   appendJournal,
+  nowMs,
 ) {
   const bodyBuf = await readBoundedBody(
     req,
@@ -673,6 +730,7 @@ async function handleCreateSession(
       status: 409,
     });
   }
+  const journalPath = join(stateDir, `${sessionId}${JOURNAL_SUFFIX}`);
 
   let discovery;
   if (body?.discovery !== undefined) {
@@ -691,12 +749,9 @@ async function handleCreateSession(
     ? null
     : readRelayAuthorization(body.relayAuthorization);
 
-  const session = createSessionState(
-    sessionId,
-    join(stateDir, `${sessionId}${JOURNAL_SUFFIX}`),
-    appendJournal,
-  );
+  const session = createSessionState(sessionId, journalPath, appendJournal);
   session.discovery = discovery;
+  session.lastActivityAtMs = nowMs;
   session.authorization = relayAuthorization;
   session.publishedAtMs = Date.now();
   // Reserve the id before the first await so two concurrent registrations
@@ -706,6 +761,13 @@ async function handleCreateSession(
   // behind in memory.
   pendingSessionIds.add(sessionId);
   try {
+    // A journal already on disk (a session no longer in memory: swept, or not
+    // loaded at start) keeps its id: appending to it would mix two sessions.
+    if (await journalExists(journalPath)) {
+      throw new RelayError("Session already exists.", "SESSION_EXISTS", {
+        status: 409,
+      });
+    }
     await appendJournalLine(session, {
       type: "session-created",
       sessionId,
@@ -1365,14 +1427,16 @@ function handleGetResult(sessions, sessionId) {
   return session.resultEnvelope;
 }
 
-async function dispatch(
-  req,
-  res,
-  { sessions, pendingSessionIds, stateDir, ledgerClient, appendJournal, now },
-) {
+async function dispatch(req, res, relay) {
+  const { sessions, pendingSessionIds, stateDir, ledgerClient, appendJournal, now } = relay;
   const url = new URL(req.url, "http://relay.local");
   const segments = url.pathname.split("/").filter(Boolean);
   const method = req.method;
+  sweepIdleSessions(relay);
+  if (segments[0] === "v1" && (segments[1] === "sessions" || segments[1] === "discovery") && segments[2] !== undefined) {
+    const named = sessions.get(segments[2]);
+    if (named !== undefined) named.lastActivityAtMs = now();
+  }
 
   if (method === "GET" && segments.length === 1 && segments[0] === "healthz") {
     writeJson(res, 200, {
@@ -1412,6 +1476,7 @@ async function dispatch(
       pendingSessionIds,
       stateDir,
       appendJournal,
+      now(),
     );
     writeJson(res, 201, { ok: true, ...result });
     return;
@@ -1525,6 +1590,7 @@ export async function createRelayServer({
   ledgerClient,
   appendJournal = defaultAppendJournal,
   now = Date.now,
+  retentionMs,
 }) {
   if (typeof stateDir !== "string" || stateDir.length === 0) {
     throw new RelayError(
@@ -1546,10 +1612,16 @@ export async function createRelayServer({
       status: 500,
     });
   }
-  await loadExistingSessions(stateDir, sessions, appendJournal);
+  if (retentionMs !== undefined && !(Number.isFinite(retentionMs) && retentionMs > 0)) {
+    throw new RelayError("retentionMs must be a positive number.", "CONFIG", {
+      status: 500,
+    });
+  }
   // Ids whose session-created line is being written but is not on disk yet.
   const pendingSessionIds = new Set();
   const clock = nonDecreasingClock(now);
+  const startedAtMs = clock.read();
+  await loadExistingSessions(stateDir, sessions, appendJournal, { retentionMs, nowMs: startedAtMs });
   const relay = {
     sessions,
     pendingSessionIds,
@@ -1557,6 +1629,8 @@ export async function createRelayServer({
     ledgerClient,
     appendJournal,
     now: () => clock.read(),
+    retentionMs,
+    lastSweepAtMs: startedAtMs,
   };
 
   const server = createServer((req, res) => {
