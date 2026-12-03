@@ -9,17 +9,17 @@ import { promisify, types } from "node:util";
 import {
   AGENT_HANDSHAKE_HELPER_NODE_MAJOR,
   AGENT_HANDSHAKE_HELPER_VERSION,
-  AGENT_HANDSHAKE_RELEASE_ASSET_PREFIX,
+  agentHandshakeReleaseAssetPrefix,
 } from "../agent-handshake/v2/constants.mjs";
 import { rawEd25519PublicKey } from "../agent-handshake/v2/host-key-certificate.mjs";
 import { localPolicyDigest, validateLocalPolicy } from "../agent-handshake/v2/policy.mjs";
 import { writePrivateFile } from "../core/private-path.mjs";
 
-const RELEASE_PREFIX = AGENT_HANDSHAKE_RELEASE_ASSET_PREFIX;
 const SHA256 = /^[0-9a-f]{64}$/;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 const BASE64URL = /^[A-Za-z0-9_-]+$/;
 const DECIMAL = /^(?:0|[1-9][0-9]*)$/;
+const HELPER_VERSION = /^(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)$/;
 const ROLES = Object.freeze(["initiator", "responder"]);
 const OPERATIONS = Object.freeze(["init", "policy", "inspect", "register", "sign", "verify-certificate"]);
 const SIGNING_OPERATIONS = Object.freeze(["identity_claim", "proposal", "acceptance", "evidence"]);
@@ -33,11 +33,20 @@ const RECORDER_FAILURE_STAGES = Object.freeze([
   "execution-launch", "execution-command-mismatch", "execution-action-expired", "execution-action-replayed",
   "execution-helper-launch", "execution-helper-failed", "execution-output-invalid", "execution-completion-failed",
   "execution-output", "execution-public-result",
+  "record-before-handler", "record-step-shape", "record-step-command", "record-step-payload", "record-step-conflict",
 ]);
 const RECORDER_FAILURES = new WeakMap();
 const execFileAsync = promisify(execFile);
 
-export const VERIFIED_HELPER_BOOTSTRAP = `const fs=require("node:fs");const crypto=require("node:crypto");const Module=require("node:module");const argv=process.argv.slice(1);const expected=argv.shift();const manifestPath=argv.shift();const helperPath=argv.shift();const manifestBytes=fs.readFileSync(manifestPath);const manifestDigest=crypto.createHash("sha256").update(manifestBytes).digest("hex");if(manifestDigest!==expected)process.exit(86);const manifest=JSON.parse(manifestBytes);if(manifest.schema!=="clockchain.agent-handshake-release-manifest/v1"||manifest.version!=="${AGENT_HANDSHAKE_HELPER_VERSION}"||!/^${AGENT_HANDSHAKE_HELPER_NODE_MAJOR}\\./.test(manifest.nodeRuntime)||!/^${AGENT_HANDSHAKE_HELPER_NODE_MAJOR}\\./.test(process.versions.node)||!Array.isArray(manifest.assets)||manifest.assets.length!==1)process.exit(86);const asset=manifest.assets[0];if(asset.filename!=="clockchain-agent-handshake.cjs"||asset.url!=="${RELEASE_PREFIX}clockchain-agent-handshake.cjs"||typeof asset.sha256!=="string"||!/^[0-9a-f]{64}$/.test(asset.sha256))process.exit(86);const helperBytes=fs.readFileSync(helperPath);const helperDigest=crypto.createHash("sha256").update(helperBytes).digest("hex");if(helperDigest!==asset.sha256)process.exit(86);process.argv=[process.execPath].concat(helperPath).concat(argv);const loaded=new Module(helperPath);loaded.filename=helperPath;loaded.paths=[];const compile=loaded._compile.bind(loaded);compile(...[helperBytes.toString("utf8")].concat(helperPath));`;
+// The bootstrap the coordinator puts in every helper step. It names the helper version
+// and its release URL, so a step from a coordinator serving another release carries a
+// different bootstrap.
+export function verifiedHelperBootstrap(version) {
+  if (!HELPER_VERSION.test(version)) fail();
+  return `const fs=require("node:fs");const crypto=require("node:crypto");const Module=require("node:module");const argv=process.argv.slice(1);const expected=argv.shift();const manifestPath=argv.shift();const helperPath=argv.shift();const manifestBytes=fs.readFileSync(manifestPath);const manifestDigest=crypto.createHash("sha256").update(manifestBytes).digest("hex");if(manifestDigest!==expected)process.exit(86);const manifest=JSON.parse(manifestBytes);if(manifest.schema!=="clockchain.agent-handshake-release-manifest/v1"||manifest.version!=="${version}"||!/^${AGENT_HANDSHAKE_HELPER_NODE_MAJOR}\\./.test(manifest.nodeRuntime)||!/^${AGENT_HANDSHAKE_HELPER_NODE_MAJOR}\\./.test(process.versions.node)||!Array.isArray(manifest.assets)||manifest.assets.length!==1)process.exit(86);const asset=manifest.assets[0];if(asset.filename!=="clockchain-agent-handshake.cjs"||asset.url!=="${agentHandshakeReleaseAssetPrefix(version)}clockchain-agent-handshake.cjs"||typeof asset.sha256!=="string"||!/^[0-9a-f]{64}$/.test(asset.sha256))process.exit(86);const helperBytes=fs.readFileSync(helperPath);const helperDigest=crypto.createHash("sha256").update(helperBytes).digest("hex");if(helperDigest!==asset.sha256)process.exit(86);process.argv=[process.execPath].concat(helperPath).concat(argv);const loaded=new Module(helperPath);loaded.filename=helperPath;loaded.paths=[];const compile=loaded._compile.bind(loaded);compile(...[helperBytes.toString("utf8")].concat(helperPath));`;
+}
+
+export const VERIFIED_HELPER_BOOTSTRAP = verifiedHelperBootstrap(AGENT_HANDSHAKE_HELPER_VERSION);
 
 function fail() {
   throw new Error("Verified release action recorder failed safely.");
@@ -172,9 +181,14 @@ export const ADAPTER_MCP_SERVER = "clockchain-local-adapter";
 export const ADAPTER_MCP_TOOL = "authorize_local_action";
 export const ADAPTER_APPROVAL_TOOL = `mcp__${ADAPTER_MCP_SERVER}__${ADAPTER_MCP_TOOL}`;
 
+// The coordinator also sends shellCommandFetch, a download-and-run form of the same
+// step. It is optional and never run here, as in src/local-adapter/server.mjs.
+const STEP_OPTIONAL_KEYS = Object.freeze(["policyDigest", "shellCommandFetch"]);
+
 function normalizeHelperStep(step) {
-  const allowed = ["approvalTool", "commandLength", "commandSha256", "operation", "policyDigest", "role", "sessionId", "shellCommand"];
-  const item = snapshotObject(step, allowed, allowed.filter((key) => key !== "policyDigest"));
+  const allowed = ["approvalTool", "commandLength", "commandSha256", "operation", "policyDigest", "role", "sessionId", "shellCommand", "shellCommandFetch"];
+  const item = snapshotObject(step, allowed, allowed.filter((key) => !STEP_OPTIONAL_KEYS.includes(key)));
+  if (item.shellCommandFetch !== undefined && typeof item.shellCommandFetch !== "string") fail();
   const shellCommand = item.shellCommand;
   if (typeof shellCommand !== "string" || shellCommand.length < 1) fail();
   const argv = parseLiteralShellWords(shellCommand);
@@ -240,11 +254,11 @@ function requestBinding(expected) {
   });
 }
 
-function validateHelperArgv(argv, workspace, manifestDigest) {
+function validateHelperArgv(argv, workspace, manifestDigest, bootstrap) {
   if (!Array.isArray(argv) || argv.length < 8 || argv.some((entry) => typeof entry !== "string")) fail();
   if (
     argv[0] !== "node" || argv[1] !== "--input-type=commonjs" || argv[2] !== "--eval" ||
-    argv[3] !== VERIFIED_HELPER_BOOTSTRAP || argv[4] !== manifestDigest || !SHA256.test(manifestDigest)
+    argv[3] !== bootstrap || argv[4] !== manifestDigest || !SHA256.test(manifestDigest)
   ) fail();
   const manifestPath = descendant(workspace, argv[5]);
   const helperPath = descendant(workspace, argv[6]);
@@ -261,7 +275,7 @@ function validateExpectedArgvBinding(argv, expected) {
   if (!argv[9].endsWith(stateSuffix)) fail();
 }
 
-function verifyReleaseAssetBytes({ helperBytes, manifestBytes, manifestDigest }) {
+function verifyReleaseAssetBytes({ helperBytes, helperVersion, manifestBytes, manifestDigest }) {
   if (!Buffer.isBuffer(manifestBytes) || manifestBytes.length < 1) fail();
   if (createHash("sha256").update(manifestBytes).digest("hex") !== manifestDigest) fail();
   let manifest;
@@ -269,13 +283,13 @@ function verifyReleaseAssetBytes({ helperBytes, manifestBytes, manifestDigest })
   if (
     manifest === null || typeof manifest !== "object" || Array.isArray(manifest) ||
     manifest.schema !== "clockchain.agent-handshake-release-manifest/v1" ||
-    manifest.version !== AGENT_HANDSHAKE_HELPER_VERSION ||
+    manifest.version !== helperVersion ||
     typeof manifest.nodeRuntime !== "string" ||
     !new RegExp(`^${AGENT_HANDSHAKE_HELPER_NODE_MAJOR}\\.`).test(manifest.nodeRuntime) ||
     !Array.isArray(manifest.assets) || manifest.assets.length !== 1
   ) fail();
   const asset = manifest.assets[0];
-  const helperUrl = `${RELEASE_PREFIX}clockchain-agent-handshake.cjs`;
+  const helperUrl = `${agentHandshakeReleaseAssetPrefix(helperVersion)}clockchain-agent-handshake.cjs`;
   if (
     asset === null || typeof asset !== "object" || Array.isArray(asset) ||
     asset.filename !== "clockchain-agent-handshake.cjs" || asset.url !== helperUrl ||
@@ -299,8 +313,11 @@ async function fetchReleaseAsset(fetchAsset, url, maxBytes, stage) {
   }
 }
 
-export async function preloadVerifiedReleaseAssets({ fetchAsset, manifestDigest, releaseAssets, workspace }) {
-  if (!SHA256.test(manifestDigest)) fail();
+export async function preloadVerifiedReleaseAssets({
+  fetchAsset, helperVersion = AGENT_HANDSHAKE_HELPER_VERSION, manifestDigest, releaseAssets, workspace,
+}) {
+  if (!SHA256.test(manifestDigest) || !HELPER_VERSION.test(helperVersion)) fail();
+  const releasePrefix = agentHandshakeReleaseAssetPrefix(helperVersion);
   let manifestBytes;
   let helperBytes;
   if (releaseAssets !== undefined) {
@@ -309,10 +326,10 @@ export async function preloadVerifiedReleaseAssets({ fetchAsset, manifestDigest,
     if (manifestBytes === null || helperBytes === null) fail();
   } else {
     if (typeof fetchAsset !== "function") fail();
-    manifestBytes = await fetchReleaseAsset(fetchAsset, `${RELEASE_PREFIX}manifest.json`, 64 * 1024, "release-manifest-fetch");
-    helperBytes = await fetchReleaseAsset(fetchAsset, `${RELEASE_PREFIX}clockchain-agent-handshake.cjs`, 1024 * 1024, "release-helper-fetch");
+    manifestBytes = await fetchReleaseAsset(fetchAsset, `${releasePrefix}manifest.json`, 64 * 1024, "release-manifest-fetch");
+    helperBytes = await fetchReleaseAsset(fetchAsset, `${releasePrefix}clockchain-agent-handshake.cjs`, 1024 * 1024, "release-helper-fetch");
   }
-  verifyReleaseAssetBytes({ helperBytes, manifestBytes, manifestDigest });
+  verifyReleaseAssetBytes({ helperBytes, helperVersion, manifestBytes, manifestDigest });
   await writeFile(join(workspace, "manifest.json"), manifestBytes, { mode: 0o600 });
   await writeFile(join(workspace, "clockchain-agent-handshake.cjs"), helperBytes, { mode: 0o600 });
 }
@@ -327,7 +344,7 @@ function adapterExecutable(runtimeExecPath) {
     `import("./clockchain-agent-authorize.cjs").catch(()=>{process.stderr.write('{"code":"HELPER_COMMAND_MISMATCH"}\\n');process.exit(86)});\n`;
 }
 
-function adapterPayload(publicKeyDer, completionDeadlineMs) {
+function adapterPayload(publicKeyDer, completionDeadlineMs, helperVersion) {
   return String.raw`"use strict";
 const { spawnSync }=require("node:child_process");
 const { createHash,createPublicKey,verify }=require("node:crypto");
@@ -338,7 +355,7 @@ const SHA=/^[0-9a-f]{64}$/;const ROLES=new Set(["initiator","responder"]);const 
 function stop(code="HELPER_COMMAND_MISMATCH"){try{process.stderr.write(JSON.stringify({code})+"\n")}catch{}process.exit(86)}
 function exact(v,keys){if(!v||typeof v!=="object"||Array.isArray(v)||Object.keys(v).sort().join(",")!==keys.slice().sort().join(","))stop();return v}
 function envelope(path,digest){const e=JSON.parse(readFileSync(path,"utf8"));if(!e||Object.keys(e).sort().join(",")!=="body,schema,signature"||e.schema!=="clockchain.agent-harness-bound-action/v1")stop();const bytes=Buffer.from(JSON.stringify(e.body));const key=createPublicKey({key:Buffer.from("${publicKeyDer}","base64"),format:"der",type:"spki"});if(!verify(null,bytes,key,Buffer.from(e.signature,"base64")))stop();const b=exact(e.body,["actionId","actionNonce","args","commandLength","commandSha256","completionRequired","completionSocket","cwd","expiresAtMs","file","manifestDigest","operation","policyDigest","requestDigest","requestLength","role","schema","sessionId","stateDir"]);if(b.schema!=="clockchain.agent-harness-bound-action-body/v2"||b.commandSha256!==digest||!Number.isSafeInteger(b.commandLength)||b.commandLength<1||!SHA.test(b.manifestDigest)||!(b.policyDigest===null||SHA.test(b.policyDigest))||!SHA.test(b.requestDigest)||!Number.isSafeInteger(b.requestLength)||b.requestLength<1||!OPS.has(b.operation)||!ROLES.has(b.role)||!Number.isSafeInteger(b.expiresAtMs)||typeof b.actionId!=="string"||typeof b.actionNonce!=="string"||typeof b.completionRequired!=="boolean"||typeof b.completionSocket!=="string")stop();if(Date.now()>b.expiresAtMs)stop("HELPER_ACTION_EXPIRED");if(b.file!==process.execPath||b.cwd!==process.cwd()||!Array.isArray(b.args)||b.args.some(v=>typeof v!=="string"))stop();const tmp=resolve(process.env.TMPDIR||"");const state=resolve(b.stateDir);if(!tmp||!state.startsWith(tmp+"/"))stop();return b}
-function assets(b){const a=b.args;if(a.length<9||a[0]!=="--input-type=commonjs"||a[1]!=="--eval"||a[3]!==b.manifestDigest||a[6]!==b.operation)stop();const mb=readFileSync(a[4]);if(createHash("sha256").update(mb).digest("hex")!==b.manifestDigest)stop();const m=JSON.parse(mb);if(m.schema!=="clockchain.agent-handshake-release-manifest/v1"||m.version!=="${AGENT_HANDSHAKE_HELPER_VERSION}"||!Array.isArray(m.assets)||m.assets.length!==1)stop();const x=m.assets[0];if(x.filename!=="clockchain-agent-handshake.cjs"||!SHA.test(x.sha256))stop();if(createHash("sha256").update(readFileSync(a[5])).digest("hex")!==x.sha256)stop()}
+function assets(b){const a=b.args;if(a.length<9||a[0]!=="--input-type=commonjs"||a[1]!=="--eval"||a[3]!==b.manifestDigest||a[6]!==b.operation)stop();const mb=readFileSync(a[4]);if(createHash("sha256").update(mb).digest("hex")!==b.manifestDigest)stop();const m=JSON.parse(mb);if(m.schema!=="clockchain.agent-handshake-release-manifest/v1"||m.version!=="${helperVersion}"||!Array.isArray(m.assets)||m.assets.length!==1)stop();const x=m.assets[0];if(x.filename!=="clockchain-agent-handshake.cjs"||!SHA.test(x.sha256))stop();if(createHash("sha256").update(readFileSync(a[5])).digest("hex")!==x.sha256)stop()}
 function completeOnce(b,result){return new Promise((ok,bad)=>{const s=createConnection(b.completionSocket);let out="";const timer=setTimeout(()=>{s.destroy();bad(new Error("transport"))},COMPLETION_ATTEMPT);s.setEncoding("utf8");s.on("connect",()=>s.write(JSON.stringify({actionId:b.actionId,actionNonce:b.actionNonce,commandSha256:b.commandSha256,requestDigest:b.requestDigest,result})+"\n"));s.on("data",c=>{out+=c;if(Buffer.byteLength(out)>MAX){s.destroy();bad(new Error("rejected"))}});s.on("end",()=>{clearTimeout(timer);try{const a=exact(JSON.parse(out),["accepted"]);a.accepted===true?ok():bad(new Error("rejected"))}catch{bad(new Error("rejected"))}});s.on("error",()=>{clearTimeout(timer);bad(new Error("transport"))})})}
 async function complete(b,result){const started=Date.now();for(let attempt=0;attempt<3&&Date.now()-started<COMPLETION_DEADLINE;attempt++){try{return await completeOnce(b,result)}catch(e){if(e&&e.message==="rejected")throw e}if(attempt<2)await new Promise(r=>setTimeout(r,100))}throw new Error("completion")}
 async function main(){if(process.argv.length!==2)stop();const root=dirname(dirname(__filename));const pendingDir=join(root,"pending"),queuedDir=join(root,"queued"),runningDir=join(root,"running"),consumedDir=join(root,"consumed");for(const e of readdirSync(queuedDir)){if(!/^[0-9]{6}-[0-9a-f]{64}\.json$/.test(e))stop()}for(const e of readdirSync(consumedDir)){if(!/^[0-9a-f]{64}\.json$/.test(e))stop()}if(readdirSync(runningDir).length!==0)stop();const entries=readdirSync(pendingDir);for(const e of entries){if(!/^[0-9a-f]{64}\.json$/.test(e))stop()}if(entries.length===0){if(readdirSync(consumedDir).length!==0)stop("HELPER_ACTION_REPLAYED");stop()}if(entries.length!==1)stop();const digest=entries[0].slice(0,-5);const pending=join(pendingDir,entries[0]),running=join(runningDir,digest+"."+process.pid+".json"),consumed=join(consumedDir,digest+".json");let b;try{try{readFileSync(consumed);stop("HELPER_ACTION_REPLAYED")}catch(e){if(e&&e.code!=="ENOENT")stop()}b=envelope(pending,digest);assets(b);try{renameSync(pending,running)}catch{try{readFileSync(consumed);stop("HELPER_ACTION_REPLAYED")}catch{}stop()}writeFileSync(consumed,JSON.stringify({schema:"clockchain.agent-harness-consumed-action/v1",commandSha256:b.commandSha256})+"\n",{encoding:"utf8",flag:"wx",mode:0o600});mkdirSync(resolve(b.stateDir),{recursive:true,mode:0o700});const child=spawnSync(b.file,b.args,{cwd:b.cwd,env:process.env,encoding:"utf8",maxBuffer:MAX});if(child.error||!Number.isSafeInteger(child.status))stop("HELPER_EXECUTION_LAUNCH_FAILED");if(child.status!==0)stop("HELPER_OPERATION_FAILED");if(typeof child.stdout!=="string"||Buffer.byteLength(child.stdout)<2||Buffer.byteLength(child.stdout)>MAX||!child.stdout.endsWith("\n")||child.stdout.slice(0,-1).includes("\n"))stop("HELPER_OUTPUT_INVALID");let result;try{result=JSON.parse(child.stdout)}catch{stop("HELPER_OUTPUT_INVALID")}if(!result||typeof result!=="object"||Array.isArray(result))stop("HELPER_OUTPUT_INVALID");if(b.completionRequired){try{await complete(b,result)}catch{stop("HELPER_COMPLETION_FAILED")}}process.stdout.write(child.stdout)}catch{stop()}finally{try{rmSync(running,{force:true})}catch{}}}
@@ -570,13 +587,16 @@ export async function createVerifiedReleaseActionRecorder(input = {}) {
   let options;
   try {
     options = snapshotObject(input, [
-      "actionTtlMs", "completionDeadlineMs", "fetchAsset", "manifestDigest", "platform",
+      "actionTtlMs", "completionDeadlineMs", "fetchAsset", "helperVersion", "manifestDigest", "platform",
       "releaseAssets", "room", "runtimeExecPath", "socketRoot",
     ], ["manifestDigest", "room", "socketRoot"]);
   } catch (error) { restage(error, "construction-options"); }
   const actionTtlMs = options.actionTtlMs ?? 5 * 60_000;
   const completionDeadlineMs = options.completionDeadlineMs ?? COMPLETION_SOCKET_DEADLINE_MS;
   const fetchAsset = options.fetchAsset ?? null;
+  // The helper release to run: the source tree's by default; the fresh-agent harness
+  // passes the version in release/agent-handshake/pin.json.
+  const helperVersion = options.helperVersion ?? AGENT_HANDSHAKE_HELPER_VERSION;
   const manifestDigest = options.manifestDigest;
   const platform = options.platform ?? process.platform;
   let room;
@@ -586,10 +606,11 @@ export async function createVerifiedReleaseActionRecorder(input = {}) {
   const runtimeExecPath = options.runtimeExecPath ?? process.execPath;
   const socketRoot = options.socketRoot;
   if (
-    !SHA256.test(manifestDigest) || room === null || typeof room !== "object" || Array.isArray(room) ||
+    !SHA256.test(manifestDigest) || !HELPER_VERSION.test(helperVersion) || room === null || typeof room !== "object" || Array.isArray(room) ||
     !Number.isSafeInteger(actionTtlMs) || actionTtlMs < 1 || actionTtlMs > 10 * 60_000 ||
     !Number.isSafeInteger(completionDeadlineMs) || completionDeadlineMs < 1 || completionDeadlineMs > 60_000
   ) throw stagedFailure("construction-options");
+  const bootstrap = verifiedHelperBootstrap(helperVersion);
   let workspace;
   let tmp;
   let runtime;
@@ -602,6 +623,7 @@ export async function createVerifiedReleaseActionRecorder(input = {}) {
   try {
     await preloadVerifiedReleaseAssets({
       fetchAsset,
+      helperVersion,
       manifestDigest,
       releaseAssets: options.releaseAssets,
       workspace,
@@ -654,7 +676,7 @@ export async function createVerifiedReleaseActionRecorder(input = {}) {
   await writePrivateFile({ path: executable, bytes: Buffer.from(adapterExecutable(runtime), "utf8") });
   await writePrivateFile({
     path: join(bin, "clockchain-agent-authorize.cjs"),
-    bytes: Buffer.from(adapterPayload(publicKeyDer, completionDeadlineMs), "utf8"),
+    bytes: Buffer.from(adapterPayload(publicKeyDer, completionDeadlineMs, helperVersion), "utf8"),
   });
   const mcpServer = join(root, "mcp-server.cjs");
   await writePrivateFile({ path: mcpServer, bytes: Buffer.from(adapterMcpServer(), "utf8") });
@@ -663,24 +685,28 @@ export async function createVerifiedReleaseActionRecorder(input = {}) {
   const retainedByCommand = new Map();
 
   function recordRetainedAction(value) {
-    if (!completionHandlerSet) fail();
-    const expected = normalizeHelperStep(value);
+    if (!completionHandlerSet) throw stagedFailure("record-before-handler");
+    let expected;
+    try { expected = normalizeHelperStep(value); } catch (error) { restage(error, "record-step-shape"); }
     const argv = [...expected.argv];
-    if (argv[0] !== "node") fail();
-    argv[5] = isAbsolute(argv[5]) ? descendant(workspace, argv[5]) : descendant(workspace, resolve(workspace, argv[5]));
-    argv[6] = isAbsolute(argv[6]) ? descendant(workspace, argv[6]) : descendant(workspace, resolve(workspace, argv[6]));
-    if (typeof argv[9] !== "string" || !argv[9].startsWith("$TMPDIR/")) fail();
-    argv[9] = descendant(tmp, resolve(tmp, argv[9].slice("$TMPDIR/".length)));
-    validateHelperArgv(argv, workspace, manifestDigest);
-    validateExpectedArgvBinding(argv, expected);
-    const request = requestBinding(expected);
+    try {
+      if (argv[0] !== "node") fail();
+      argv[5] = isAbsolute(argv[5]) ? descendant(workspace, argv[5]) : descendant(workspace, resolve(workspace, argv[5]));
+      argv[6] = isAbsolute(argv[6]) ? descendant(workspace, argv[6]) : descendant(workspace, resolve(workspace, argv[6]));
+      if (typeof argv[9] !== "string" || !argv[9].startsWith("$TMPDIR/")) fail();
+      argv[9] = descendant(tmp, resolve(tmp, argv[9].slice("$TMPDIR/".length)));
+      validateHelperArgv(argv, workspace, manifestDigest, bootstrap);
+      validateExpectedArgvBinding(argv, expected);
+    } catch (error) { restage(error, "record-step-command"); }
+    let request;
+    try { request = requestBinding(expected); } catch (error) { restage(error, "record-step-payload"); }
     const prior = retainedByCommand.get(expected.commandSha256);
     if (prior !== undefined) {
       if (
         prior.operation !== expected.operation || prior.requestDigest !== request.digest ||
         prior.requestLength !== request.length || prior.role !== expected.role ||
         prior.sessionId !== expected.sessionId || prior.policyDigest !== (expected.policyDigest ?? request.policyDigest ?? EMPTY_DIGEST)
-      ) fail();
+      ) throw stagedFailure("record-step-conflict");
       return prior;
     }
     const issuedAtMs = Date.now();

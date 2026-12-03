@@ -65,7 +65,9 @@ async function main(argv) {
 
   const shutdown = () => {
     process.stdout.write("Relay shutting down.\n");
-    server.close(() => process.exit(0));
+    // Exit even if a connection somehow outlives the server's own forced close.
+    setTimeout(() => process.exit(0), 5_000).unref();
+    server.shutdown().then(() => process.exit(0));
   };
   process.on("SIGINT", shutdown);
   process.on("SIGTERM", shutdown);

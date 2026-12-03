@@ -25,6 +25,11 @@ export const AGENT_HANDSHAKE_HELPER_NODE_MAJOR = "24";
 export const AGENT_HANDSHAKE_RELEASE_TAG = `v${AGENT_HANDSHAKE_HELPER_VERSION}`;
 export const AGENT_HANDSHAKE_RELEASE_ASSET_PREFIX =
   `https://github.com/thetangstr/clockchain-handshake-v2/releases/download/${AGENT_HANDSHAKE_RELEASE_TAG}/`;
+// The same prefix for any helper version. The fresh-agent harness uses it with the
+// version in release/agent-handshake/pin.json, which can lag the version above.
+export function agentHandshakeReleaseAssetPrefix(version) {
+  return `https://github.com/thetangstr/clockchain-handshake-v2/releases/download/v${version}/`;
+}
 
 // The published @d4d.group/local-adapter npm package version. Deliberately NOT
 // in lockstep with AGENT_HANDSHAKE_HELPER_VERSION: the adapter is a client

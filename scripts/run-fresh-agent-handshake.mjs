@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
 
-import { runFreshAgentHandshake } from "../src/testing/fresh-agent-client.mjs";
+import { freshAgentFailureStage, runFreshAgentHandshake } from "../src/testing/fresh-agent-client.mjs";
 import { monitorSession } from "../src/testing/fresh-agent-monitor.mjs";
 
 const execFileAsync = promisify(execFile);
@@ -87,7 +87,10 @@ async function main() {
   }
 }
 
-main().catch(() => {
+// The stage code names where the run stopped from a fixed list; errors raised here,
+// before the run starts (prompts, environment), are "script-setup".
+main().catch((error) => {
   process.stderr.write(SAFE_ERROR);
+  process.stderr.write(`stage: ${freshAgentFailureStage(error) ?? "script-setup"}\n`);
   process.exitCode = 1;
 });

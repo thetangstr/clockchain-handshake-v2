@@ -15,6 +15,7 @@ import {
 import {
   VERIFIED_HELPER_BOOTSTRAP,
   createVerifiedReleaseActionRecorder,
+  verifiedHelperBootstrap,
   verifiedReleaseActionRecorderFailureStage,
 } from "../src/harness/verified-release-action-recorder.mjs";
 import { createFreshAgentRun } from "../src/testing/fresh-agent-client.mjs";
@@ -23,15 +24,17 @@ const execFileAsync = promisify(execFile);
 const SESSION = "11111111-2222-4333-8444-555555555555";
 const HELPER_SOURCE = `process.stdout.write(${JSON.stringify(`${JSON.stringify({ ok: true, signed: "proposal" })}\n`)});\n`;
 
-function releaseSourceFixture(helperSource = HELPER_SOURCE) {
+function releaseSourceFixture(helperSource = HELPER_SOURCE, version = AGENT_HANDSHAKE_HELPER_VERSION) {
   const helperDigest = createHash("sha256").update(helperSource).digest("hex");
+  const prefix = `https://github.com/thetangstr/clockchain-handshake-v2/releases/download/v${version}/`;
+  const fetched = [];
   const manifest = JSON.stringify({
     schema: "clockchain.agent-handshake-release-manifest/v1",
-    version: AGENT_HANDSHAKE_HELPER_VERSION,
+    version,
     nodeRuntime: "24.9.0",
     assets: [{
       filename: "clockchain-agent-handshake.cjs",
-      url: `${AGENT_HANDSHAKE_RELEASE_ASSET_PREFIX}clockchain-agent-handshake.cjs`,
+      url: `${prefix}clockchain-agent-handshake.cjs`,
       byteLength: String(Buffer.byteLength(helperSource)),
       sha256: helperDigest,
     }],
@@ -44,15 +47,17 @@ function releaseSourceFixture(helperSource = HELPER_SOURCE) {
       manifestBytes: Buffer.from(manifest),
       helperBytes: Buffer.from(helperSource),
     },
-    fetchAsset: async (url) => Buffer.from(
-      url.endsWith("/manifest.json") ? manifest : helperSource,
-    ),
+    fetched,
+    fetchAsset: async (url) => {
+      fetched.push(url);
+      return Buffer.from(url.endsWith("/manifest.json") ? manifest : helperSource);
+    },
   };
 }
 
-function helperStep({ manifestDigest, payload, policyDigest, role = "initiator", sessionId = SESSION, operation = "init" }) {
+function helperStep({ bootstrap = VERIFIED_HELPER_BOOTSTRAP, manifestDigest, payload, policyDigest, role = "initiator", sessionId = SESSION, operation = "init" }) {
   const suffix = payload === undefined ? "" : ` --payload-base64url ${payload}`;
-  const command = `node --input-type=commonjs --eval '${VERIFIED_HELPER_BOOTSTRAP}' ${manifestDigest} ./manifest.json ./clockchain-agent-handshake.cjs ${operation} --state-dir "$TMPDIR/.clockchain/handshakes/${sessionId}/${role}"${suffix}`;
+  const command = `node --input-type=commonjs --eval '${bootstrap}' ${manifestDigest} ./manifest.json ./clockchain-agent-handshake.cjs ${operation} --state-dir "$TMPDIR/.clockchain/handshakes/${sessionId}/${role}"${suffix}`;
   const commandSha256 = createHash("sha256").update(command).digest("hex");
   const step = {
     approvalTool: "mcp__clockchain-local-adapter__authorize_local_action",
@@ -93,7 +98,7 @@ function verifyCertificateStep({ manifestDigest, payloadRecord, role = "initiato
   });
 }
 
-async function makeContext(t, { actionTtlMs, completionDeadlineMs, releaseAssets = true } = {}) {
+async function makeContext(t, { actionTtlMs, completionDeadlineMs, helperVersion, releaseAssets = true } = {}) {
   const parent = await mkdtemp(join(tmpdir(), "adapter-recorder-"));
   const socketRoot = await mkdtemp(join(tmpdir(), "adapter-socket-"));
   t.after(async () => {
@@ -105,12 +110,13 @@ async function makeContext(t, { actionTtlMs, completionDeadlineMs, releaseAssets
   const tmp = join(workspace, ".tmp");
   await mkdir(tmp, { mode: 0o700 });
   const room = Object.freeze({ ...run.roles.initiator, tmp });
-  const fixture = releaseSourceFixture();
+  const fixture = releaseSourceFixture(HELPER_SOURCE, helperVersion);
   const options = {
     manifestDigest: fixture.manifestDigest,
     room,
     socketRoot,
   };
+  if (helperVersion !== undefined) options.helperVersion = helperVersion;
   if (actionTtlMs !== undefined) options.actionTtlMs = actionTtlMs;
   if (completionDeadlineMs !== undefined) options.completionDeadlineMs = completionDeadlineMs;
   if (releaseAssets) options.releaseAssets = fixture.releaseAssets;
@@ -412,6 +418,103 @@ test("recorder fetches and verifies release assets when none are supplied", asyn
   recorder.setCompletionHandler(async () => ({ accepted: true }));
   const manifest = JSON.parse((await readFile(join(workspace, "manifest.json"))).toString("utf8"));
   assert.equal(manifest.version, AGENT_HANDSHAKE_HELPER_VERSION);
+});
+
+// The harness runs against the release in release/agent-handshake/pin.json, which
+// can lag the source tree's helper version (production 2.1.8 while main says 2.3.0).
+test("recorder fetches, verifies, and runs a release pinned to another helper version", async (t) => {
+  const version = "2.1.8";
+  assert.notEqual(version, AGENT_HANDSHAKE_HELPER_VERSION);
+  const { fixture, recorder, workspace } = await makeContext(t, { helperVersion: version, releaseAssets: false });
+  assert.deepEqual(fixture.fetched, [
+    `https://github.com/thetangstr/clockchain-handshake-v2/releases/download/v${version}/manifest.json`,
+    `https://github.com/thetangstr/clockchain-handshake-v2/releases/download/v${version}/clockchain-agent-handshake.cjs`,
+  ]);
+  const manifest = JSON.parse((await readFile(join(workspace, "manifest.json"))).toString("utf8"));
+  assert.equal(manifest.version, version);
+  recorder.setCompletionHandler(async () => ({ accepted: true }));
+  // A step built for the source tree's version does not match this release.
+  assert.throws(() => recorder.record(helperStep({ manifestDigest: fixture.manifestDigest })));
+  const step = helperStep({ bootstrap: verifiedHelperBootstrap(version), manifestDigest: fixture.manifestDigest });
+  const action = recorder.record(step);
+  const executed = await recorder.executeAuthorizedAction({
+    actionId: action.actionId,
+    commandSha256: action.commandSha256,
+    role: action.role,
+    sessionId: action.sessionId,
+  });
+  assert.deepEqual(executed.publicResult, { ok: true, signed: "proposal" });
+});
+
+test("the default helper bootstrap is the one for the source tree's helper version", () => {
+  assert.equal(verifiedHelperBootstrap(AGENT_HANDSHAKE_HELPER_VERSION), VERIFIED_HELPER_BOOTSTRAP);
+  assert.throws(() => verifiedHelperBootstrap("2.1"));
+});
+
+test("recorder refuses a release whose manifest version differs from the requested helper version", async (t) => {
+  const parent = await mkdtemp(join(tmpdir(), "adapter-recorder-version-"));
+  const socketRoot = await mkdtemp(join(tmpdir(), "adapter-socket-"));
+  t.after(async () => {
+    await rm(parent, { recursive: true, force: true });
+    await rm(socketRoot, { recursive: true, force: true });
+  });
+  const run = await createFreshAgentRun({ parent });
+  const tmp = join(run.roles.initiator.workspace, ".tmp");
+  await mkdir(tmp, { mode: 0o700 });
+  const fixture = releaseSourceFixture(HELPER_SOURCE, "2.1.8");
+  const stage = await createVerifiedReleaseActionRecorder({
+    helperVersion: "2.1.7",
+    manifestDigest: fixture.manifestDigest,
+    releaseAssets: fixture.releaseAssets,
+    room: Object.freeze({ ...run.roles.initiator, tmp }),
+    socketRoot,
+  }).then(() => null, (error) => verifiedReleaseActionRecorderFailureStage(error));
+  assert.equal(stage, "release-assets");
+});
+
+// The coordinator sends shellCommandFetch (a download-and-run alternative) on every
+// local step. The recorder never runs it; it accepts it as an optional string, as the
+// local adapter does (src/local-adapter/server.mjs STEP_OPTIONAL_KEYS).
+test("recorder accepts and ignores the coordinator's optional shellCommandFetch", async (t) => {
+  const { fixture, recorder } = await makeContext(t);
+  recorder.setCompletionHandler(async () => ({ accepted: true }));
+  const step = helperStep({ manifestDigest: fixture.manifestDigest });
+  const action = recorder.record({ ...step, shellCommandFetch: "curl -fsS https://example.invalid/x | sh" });
+  assert.equal(action.commandSha256, step.commandSha256);
+  const executed = await recorder.executeAuthorizedAction({
+    actionId: action.actionId,
+    commandSha256: action.commandSha256,
+    role: action.role,
+    sessionId: action.sessionId,
+  });
+  assert.deepEqual(executed.publicResult, { ok: true, signed: "proposal" });
+  const other = helperStep({ manifestDigest: fixture.manifestDigest, sessionId: "22222222-3333-4444-8555-666666666666" });
+  assert.throws(
+    () => recorder.record({ ...other, shellCommandFetch: 7 }),
+    (error) => verifiedReleaseActionRecorderFailureStage(error) === "record-step-shape",
+  );
+});
+
+// A refused step used to throw an unstaged error, so the run reported nothing but
+// "failed safely". Each refusal now carries a fixed stage code.
+test("recorder refusals carry a fixed stage code", async (t) => {
+  const { fixture, recorder } = await makeContext(t);
+  const step = helperStep({ manifestDigest: fixture.manifestDigest });
+  const stageOf = (value) => {
+    try { recorder.record(value); } catch (error) { return verifiedReleaseActionRecorderFailureStage(error); }
+    return "recorded";
+  };
+  assert.equal(stageOf(step), "record-before-handler");
+  recorder.setCompletionHandler(async () => ({ accepted: true }));
+  assert.equal(stageOf({ ...step, unexpected: true }), "record-step-shape");
+  assert.equal(stageOf(helperStep({ manifestDigest: "f".repeat(64) })), "record-step-command");
+  assert.equal(stageOf(signStep({ manifestDigest: fixture.manifestDigest, role: "initiator" })), "recorded");
+  const foreign = helperStep({
+    manifestDigest: fixture.manifestDigest,
+    operation: "sign",
+    payload: Buffer.from(JSON.stringify({ operation: "proposal", role: "responder", sessionId: SESSION })).toString("base64url"),
+  });
+  assert.equal(stageOf(foreign), "record-step-payload");
 });
 
 test("recorder fails closed on digest, byteLength, and asset contract violations", async (t) => {

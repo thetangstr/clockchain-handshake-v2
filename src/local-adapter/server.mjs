@@ -20,7 +20,7 @@
 // is actionable where a bare refusal is not.
 
 import { execFile } from "node:child_process";
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { mkdirSync, readFileSync } from "node:fs";
 import { tmpdir as osTmpdir } from "node:os";
 import { isAbsolute, join, relative, resolve } from "node:path";
@@ -48,8 +48,9 @@ const execFileAsync = promisify(execFile);
 export const ADAPTER_NAME = "clockchain-local-adapter";
 export const ADAPTER_TOOL = "authorize_local_action";
 export const ADAPTER_APPROVAL_TOOL = `mcp__${ADAPTER_NAME}__${ADAPTER_TOOL}`;
-// While the ACM4 demo pin is live, the hosted edge routes /handshake/mcp to a
-// frozen 2.1.6 instance and the current build's handshake surface is /next.
+// The hosted edge serves the current build's handshake surface at both
+// /handshake/mcp and /next/handshake/mcp; the old 2.1.6 ACM4 demo instance is
+// under /acm4/. This default stays on /next.
 // CLOCKCHAIN_LOCAL_ADAPTER_ENDPOINT remains available as an override for
 // custom endpoints (server.mjs:~470); it is not needed while this default
 // matches the live route.
@@ -83,6 +84,21 @@ export const ADAPTER_RELEASE_MISMATCH_REFUSAL =
   "restart your MCP client. If the adapter is already current, the step is " +
   "pinned to a different release — a mismatch that must not be bypassed.";
 const GENERIC_REFUSAL = "Clockchain local adapter refused the action.";
+
+// The coordinator asks the Responder for a fresh high-entropy acceptanceIdempotencyKey
+// on agent_handshake_accept_invitation, reused only when the same invitation is
+// retried. A model without a source of randomness may skip it or invent a guessable
+// one, and anyone holding the pasted invitation could then resume that claim. So the
+// adapter always sends its own key, 32 random bytes, kept per invitation for the
+// adapter's lifetime. A key the caller passes is used only as a label: the same
+// invitation and label get the same adapter key on a retry.
+const ACCEPT_INVITATION_TOOL = "agent_handshake_accept_invitation";
+const ACCEPTANCE_KEY = "acceptanceIdempotencyKey";
+const ACCEPTANCE_KEY_DESCRIPTION =
+  "Optional. The local adapter always supplies the key that is sent: one high-entropy " +
+  "key per invitation, reused when the same invitation is retried with the same value " +
+  "here, which is used only as a label. Reuse lasts one adapter process: after a " +
+  "restart a retry gets a new key and the server refuses it.";
 
 const OPERATIONS = Object.freeze(["init", "policy", "inspect", "register", "sign", "verify-certificate"]);
 const PAYLOAD_OPERATIONS = Object.freeze(["policy", "sign", "verify-certificate"]);
@@ -477,6 +493,36 @@ export function createLocalAdapterServer(options = {}) {
   let upstreamId = 0;
   let upstreamInit = null;
   let pendingExecution = Promise.resolve();
+  const acceptanceKeys = new Map();
+
+  function withAcceptanceKey(params) {
+    const args = params.arguments;
+    if (
+      params.name !== ACCEPT_INVITATION_TOOL || !isPlain(args) || typeof args.invitation !== "string"
+    ) return params;
+    const label = typeof args[ACCEPTANCE_KEY] === "string" ? args[ACCEPTANCE_KEY] : "";
+    const slot = createHash("sha256").update(`${args.invitation}\0${label}`).digest("hex");
+    if (!acceptanceKeys.has(slot)) acceptanceKeys.set(slot, randomBytes(32).toString("base64url"));
+    return { ...params, arguments: { ...args, [ACCEPTANCE_KEY]: acceptanceKeys.get(slot) } };
+  }
+
+  function describeAcceptanceKey(tool) {
+    const schema = isPlain(tool) && tool.name === ACCEPT_INVITATION_TOOL ? tool.inputSchema : undefined;
+    if (!isPlain(schema) || !isPlain(schema.properties) || !isPlain(schema.properties[ACCEPTANCE_KEY])) return tool;
+    return {
+      ...tool,
+      inputSchema: {
+        ...schema,
+        properties: {
+          ...schema.properties,
+          [ACCEPTANCE_KEY]: { ...schema.properties[ACCEPTANCE_KEY], description: ACCEPTANCE_KEY_DESCRIPTION },
+        },
+        ...(Array.isArray(schema.required)
+          ? { required: schema.required.filter((name) => name !== ACCEPTANCE_KEY) }
+          : {}),
+      },
+    };
+  }
 
   async function upstreamRequest(method, params, { notification = false } = {}) {
     const id = ++upstreamId;
@@ -647,7 +693,7 @@ export function createLocalAdapterServer(options = {}) {
       return {
         jsonrpc: "2.0",
         id,
-        result: { ...result, tools: [...tools, ADAPTER_TOOL_DEFINITION] },
+        result: { ...result, tools: [...tools.map(describeAcceptanceKey), ADAPTER_TOOL_DEFINITION] },
       };
     } catch {
       // An unreachable coordinator must not hide the one tool that is local.
@@ -669,7 +715,7 @@ export function createLocalAdapterServer(options = {}) {
     }
     let envelope;
     try {
-      envelope = await upstreamRequest("tools/call", params);
+      envelope = await upstreamRequest("tools/call", withAcceptanceKey(params));
     } catch {
       return {
         jsonrpc: "2.0",

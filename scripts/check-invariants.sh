@@ -7,6 +7,9 @@
 #
 #   bash scripts/check-invariants.sh            # PENDING codes are informational
 #   bash scripts/check-invariants.sh --strict   # PENDING codes are failures
+#   ALLOW_MISSING_DONOR=1 bash scripts/check-invariants.sh
+#                                               # check 7 prints SKIP instead of failing
+#                                               # where the pure-port donor is absent
 set -uo pipefail
 cd "$(dirname "$0")/.." || exit 1
 
@@ -91,11 +94,14 @@ printf '\n== 3. Human-paced wait sweep ==\n'
 #   ADVANCE_WAIT_CAP_MS (src/harness/checkpoint-completion.mjs) — the per-call
 #     long-poll ceiling inside the trusted next-advancement loop; machine-paced
 #     and bounded by the 45s advance budget below the completion deadline
-ALLOW='DEFAULT_REQUEST_TIMEOUT_MS|MAX_CONFIGURED_TIMEOUT_MS|MAX_RETRY_AFTER_MS|MAX_BACKOFF_DELAY_MS|MAX_TOTAL_RETRY_WAIT_MS|RATE_LIMIT_FLOOR_WAIT_MS|MIN_POLL_INTERVAL_MS|MAX_POLL_DURATION_MS|WRITE_RETRY_BACKOFF_MS|ACK_WRITE_BUDGET_MS|MIN_USABLE_POLL_MS|EXPIRY_WINDOW_MS|HUMAN_PACED_MINIMUM_MS|MAX_COMPLETION_DEADLINE_MS|COMPLETION_SOCKET_DEADLINE_MS|POLL_INTERVAL_MS|REQUEST_TIMEOUT_MS|DEFAULT_TIMEOUT_MS|DEFAULT_WAIT_MS|MAX_WAIT_MS|ADVANCE_WAIT_CAP_MS'
+#   LEGACY_INVITATION_CLAIM_WINDOW_MS (src/agent-handshake/v2/production-adapter.mjs)
+#     — the spec's 120s claim window (constraint 15), used only as the upper bound of
+#     the host's observation when an older coordinator does not publish claimExpiresAtMs
+ALLOW='DEFAULT_REQUEST_TIMEOUT_MS|MAX_CONFIGURED_TIMEOUT_MS|MAX_RETRY_AFTER_MS|MAX_BACKOFF_DELAY_MS|MAX_TOTAL_RETRY_WAIT_MS|RATE_LIMIT_FLOOR_WAIT_MS|MIN_POLL_INTERVAL_MS|MAX_POLL_DURATION_MS|WRITE_RETRY_BACKOFF_MS|ACK_WRITE_BUDGET_MS|MIN_USABLE_POLL_MS|EXPIRY_WINDOW_MS|HUMAN_PACED_MINIMUM_MS|MAX_COMPLETION_DEADLINE_MS|COMPLETION_SOCKET_DEADLINE_MS|POLL_INTERVAL_MS|REQUEST_TIMEOUT_MS|DEFAULT_TIMEOUT_MS|DEFAULT_WAIT_MS|MAX_WAIT_MS|ADVANCE_WAIT_CAP_MS|LEGACY_INVITATION_CLAIM_WINDOW_MS'
 SHORT=$(grep -rnE '^(export )?const [A-Z_]*(TIMEOUT|DEADLINE|WINDOW|WAIT|POLL|EXPIR)[A-Z_]*_MS *=' src 2>/dev/null \
   | grep -vE "$ALLOW" || true)
 info "scanned: src/ for (TIMEOUT|DEADLINE|WINDOW|WAIT|POLL|EXPIR)*_MS constants"
-info "allowlisted machine-paced bounds: 18 names (see script comments for why)"
+info "allowlisted machine-paced bounds: $(printf '%s\n' "$ALLOW" | tr '|' '\n' | wc -l | tr -d ' ') names (see script comments for why)"
 if [ -n "$SHORT" ]; then
   fail "unrecognised wait constant — classify it as human- or machine-paced:"
   printf '        %s\n' "$SHORT"
@@ -183,6 +189,9 @@ fi
 
 printf '\n== 7. Pure-port byte fidelity ==\n'
 # The pure ports must still differ from the donor only in import specifiers.
+# The donor path is fixed here and in scripts/port-pure.mjs. Where it is absent the
+# check fails, unless ALLOW_MISSING_DONOR=1 accepts that gap explicitly: then it prints
+# SKIP and does not count as a failure.
 if [ -d /Users/Kailor/conductor/workspaces/clockchain-handshake/riyadh-v3 ]; then
   if node scripts/port-pure.mjs --check >/tmp/port-check.txt 2>&1; then
     pass "all 15 pure modules still byte-faithful to the donor"
@@ -191,8 +200,10 @@ if [ -d /Users/Kailor/conductor/workspaces/clockchain-handshake/riyadh-v3 ]; the
     fail "a pure port has drifted from the donor:"
     sed 's/^/        /' /tmp/port-check.txt
   fi
+elif [ "${ALLOW_MISSING_DONOR:-0}" = "1" ]; then
+  printf 'SKIP  %s\n' "donor not present: byte-fidelity is UNVERIFIED on this machine (gap accepted by ALLOW_MISSING_DONOR=1)"
 else
-  fail "donor not present: byte-fidelity is UNVERIFIED on this machine (run where the donor exists, or accept the gap explicitly)"
+  fail "donor not present: byte-fidelity is UNVERIFIED on this machine (run where the donor exists, or set ALLOW_MISSING_DONOR=1 to accept the gap explicitly)"
 fi
 
 printf '\n'

@@ -621,6 +621,100 @@ test("tools/call forwards params verbatim and returns an upstream error as its c
   assert.deepEqual(failed.error, { code: -32000, message: "Clockchain local adapter upstream request failed." });
 });
 
+// The coordinator asks the Responder for a fresh high-entropy acceptanceIdempotencyKey,
+// reused only when the same invitation is retried. A model without a source of
+// randomness may skip it or invent a guessable one, and anyone holding the pasted
+// invitation could then resume that claim. So the adapter always sends its own key; a
+// key the caller passes only labels which of the adapter's keys to reuse.
+const ACCEPT_INVITATION = "agent_handshake_accept_invitation";
+const INVITATION_A = `eyJ${"a".repeat(120)}.${"b".repeat(40)}`;
+const INVITATION_B = `eyJ${"c".repeat(120)}.${"d".repeat(40)}`;
+const ADAPTER_KEY = /^[A-Za-z0-9_-]{43}$/;
+
+function recordingUpstream(calls, tools = []) {
+  return async (url, init) => {
+    const request = JSON.parse(init.body);
+    if (request.method === "tools/call") calls.push(request.params);
+    const result = request.method === "tools/list" ? { tools } : rpcResult({ ok: true });
+    return fakeResponse({ jsonrpc: "2.0", id: request.id, result });
+  };
+}
+
+test("accept_invitation always sends an adapter-generated key, one per invitation and caller label, reused on retry", async (t) => {
+  const calls = [];
+  const { make } = await makeContext(t);
+  const server = make({ fetchImpl: recordingUpstream(calls) });
+  const guessable = "123e4567-e89b-12d3-a456-426614174000";
+  const sent = async (args) => {
+    await call(server, calls.length + 1, ACCEPT_INVITATION, args);
+    return calls.at(-1);
+  };
+  const first = await sent({ invitation: INVITATION_A });
+  const key = first.arguments.acceptanceIdempotencyKey;
+  assert.match(key, ADAPTER_KEY, "32 random bytes, base64url");
+  assert.deepEqual(first, { name: ACCEPT_INVITATION, arguments: { invitation: INVITATION_A, acceptanceIdempotencyKey: key } });
+  assert.deepEqual(await sent({ invitation: INVITATION_A }), first, "a retry of the same invitation reuses its key");
+
+  const other = (await sent({ invitation: INVITATION_B })).arguments.acceptanceIdempotencyKey;
+  assert.match(other, ADAPTER_KEY);
+  assert.notEqual(other, key, "another invitation gets another key");
+
+  const labelled = (await sent({ invitation: INVITATION_A, acceptanceIdempotencyKey: guessable })).arguments;
+  assert.equal(labelled.invitation, INVITATION_A);
+  assert.match(labelled.acceptanceIdempotencyKey, ADAPTER_KEY, "the caller's key never reaches the wire");
+  assert.notEqual(labelled.acceptanceIdempotencyKey, key);
+  assert.deepEqual(
+    (await sent({ invitation: INVITATION_A, acceptanceIdempotencyKey: guessable })).arguments,
+    labelled,
+    "a retry with the same caller key reuses the same adapter key",
+  );
+
+  for (const absent of [null, ""]) {
+    assert.deepEqual(
+      (await sent({ invitation: INVITATION_A, acceptanceIdempotencyKey: absent })).arguments,
+      { invitation: INVITATION_A, acceptanceIdempotencyKey: key },
+      `${JSON.stringify(absent)} is handled as an absent key`,
+    );
+  }
+
+  const malformed = { invitation: 42, acceptanceIdempotencyKey: guessable };
+  assert.deepEqual(await sent(malformed), { name: ACCEPT_INVITATION, arguments: malformed }, "upstream decides on a non-string invitation");
+  assert.deepEqual(await sent({}), { name: ACCEPT_INVITATION, arguments: {} });
+
+  await call(server, 99, "agent_handshake_status", { access: "tok" });
+  assert.deepEqual(calls.at(-1), { name: "agent_handshake_status", arguments: { access: "tok" } });
+});
+
+test("tools/list describes acceptanceIdempotencyKey as optional and always supplied by the adapter", async (t) => {
+  const accept = {
+    name: ACCEPT_INVITATION,
+    description: "Accept a Responder invitation.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        invitation: { type: "string", minLength: 80, maxLength: 4096 },
+        acceptanceIdempotencyKey: { type: "string" },
+      },
+      required: ["invitation", "acceptanceIdempotencyKey"],
+      additionalProperties: false,
+    },
+  };
+  const join = { name: "agent_handshake_join", inputSchema: { type: "object", properties: {} } };
+  const { make } = await makeContext(t);
+  const server = make({ fetchImpl: recordingUpstream([], [accept, join]) });
+  const listed = await server.handleMessage({ jsonrpc: "2.0", id: 9, method: "tools/list", params: {} });
+  const [listedAccept, listedJoin] = listed.result.tools;
+  const property = listedAccept.inputSchema.properties.acceptanceIdempotencyKey;
+  assert.equal(property.type, "string");
+  assert.match(property.description, /^Optional\. .*always supplies/);
+  assert.match(property.description, /restart/);
+  assert.deepEqual(listedAccept.inputSchema.required, ["invitation"], "the adapter-supplied key is never required");
+  assert.deepEqual(listedAccept.inputSchema.properties.invitation, accept.inputSchema.properties.invitation);
+  assert.equal(listedAccept.inputSchema.additionalProperties, false);
+  assert.deepEqual(listedJoin, join);
+  assert.equal(listed.result.tools.at(-1).name, ADAPTER_TOOL);
+});
+
 test("initialize proxies upstream lazily and falls back when unreachable", async (t) => {
   let initCalls = 0;
   const { make } = await makeContext(t);

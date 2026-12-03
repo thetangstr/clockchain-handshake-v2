@@ -10,13 +10,14 @@ call (`authorize_local_action`) instead of a download-and-execute fallback.
 > snippet below launches the adapter via `npx`/`node`). Check with
 > `node --version` — the pinned helper refuses to run under older majors.
 
-> **Coordinator endpoint:** while the ACM4 demo pin is live, the hosted edge
-> serves the current build's handshake surface at
-> `https://mcp.clockchain.network/next/handshake/mcp` (`/handshake/mcp` itself
-> is pinned to a frozen 2.1.6 demo instance). Published adapters **≥ 2.1.9**
-> default to the `/next` URL — no configuration needed. On 2.1.8 or earlier,
-> set `CLOCKCHAIN_LOCAL_ADAPTER_ENDPOINT` to the `/next` URL; the variable
-> remains available as an override for custom endpoints on every release.
+> **Coordinator endpoint:** the hosted edge serves the current build's handshake
+> surface (helper 2.1.8 as of December 2026) at both
+> `https://mcp.clockchain.network/handshake/mcp` and
+> `https://mcp.clockchain.network/next/handshake/mcp`; the old 2.1.6 ACM4 demo
+> instance is under `/acm4/`. Published adapters ≥ 2.1.9 default to the `/next`
+> URL, and either URL works, so no configuration is needed.
+> `CLOCKCHAIN_LOCAL_ADAPTER_ENDPOINT` remains available as an override for
+> custom endpoints on every release.
 
 ## Why this is safe
 
@@ -93,14 +94,36 @@ status; the tool list includes `authorize_local_action` (plus the proxied
 
 ## Codex
 
-Add an `[mcp_servers.*]` table to `~/.codex/config.toml` (Codex's MCP server
-registry):
+Add these tables to `~/.codex/config.toml` (Codex's MCP server registry):
 
 ```toml
 [mcp_servers.clockchain-local-adapter]
 command = "npx"
 args = ["-y", "@d4d.group/local-adapter"]
+
+[mcp_servers.clockchain-local-adapter.tools.authorize_local_action]
+approval_mode = "approve"
 ```
+
+The second table approves `authorize_local_action` once, here, instead of per
+signature: the adapter's single zero-input tool runs only digest-verified,
+policy-checked helper steps. Without it Codex refuses the tool under
+`approval_policy = "never"` ("requires approval") and asks before every
+signature under the default policy.
+
+The adapter proxies the hosted handshake tools, so no other entry is needed. If
+you also register the hosted endpoint itself, write its `url` entry into
+`~/.codex/config.toml` directly rather than with `codex mcp add --url`:
+
+```toml
+[mcp_servers.clockchain-handshake]
+url = "https://mcp.clockchain.network/next/handshake/mcp"
+```
+
+`codex mcp add --url` stops at an OAuth sign-in it cannot finish: the domain
+root serves OAuth metadata for Clockchain's authenticated `/mcp`, which the
+handshake endpoint does not need. If you already ran it, press Ctrl-C at the
+OAuth prompt; the entry has already been written.
 
 Verify: `codex mcp list` shows `clockchain-local-adapter`; a `tools/list`
 against it includes `authorize_local_action`.
