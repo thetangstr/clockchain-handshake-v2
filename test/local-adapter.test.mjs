@@ -621,6 +621,75 @@ test("tools/call forwards params verbatim and returns an upstream error as its c
   assert.deepEqual(failed.error, { code: -32000, message: "Clockchain local adapter upstream request failed." });
 });
 
+// The coordinator asks the Responder for a fresh high-entropy acceptanceIdempotencyKey,
+// reused only when the same invitation is retried. Models skip it or invent weak ones,
+// so the adapter supplies it when the caller does not.
+const ACCEPT_INVITATION = "agent_handshake_accept_invitation";
+const INVITATION_A = `eyJ${"a".repeat(120)}.${"b".repeat(40)}`;
+const INVITATION_B = `eyJ${"c".repeat(120)}.${"d".repeat(40)}`;
+
+function recordingUpstream(calls, tools = []) {
+  return async (url, init) => {
+    const request = JSON.parse(init.body);
+    if (request.method === "tools/call") calls.push(request.params);
+    const result = request.method === "tools/list" ? { tools } : rpcResult({ ok: true });
+    return fakeResponse({ jsonrpc: "2.0", id: request.id, result });
+  };
+}
+
+test("accept_invitation without a key gets one adapter-generated key per invitation, reused on retry", async (t) => {
+  const calls = [];
+  const { make } = await makeContext(t);
+  const server = make({ fetchImpl: recordingUpstream(calls) });
+  await call(server, 1, ACCEPT_INVITATION, { invitation: INVITATION_A });
+  await call(server, 2, ACCEPT_INVITATION, { invitation: INVITATION_A });
+  await call(server, 3, ACCEPT_INVITATION, { invitation: INVITATION_B });
+  await call(server, 4, ACCEPT_INVITATION, { invitation: INVITATION_A, acceptanceIdempotencyKey: "caller-supplied-key" });
+  await call(server, 5, "agent_handshake_status", { access: "tok" });
+  const [first, retry, other, supplied, status] = calls;
+  const key = first.arguments.acceptanceIdempotencyKey;
+  assert.match(key, /^[A-Za-z0-9_-]{43}$/, "32 random bytes, base64url");
+  assert.deepEqual(first, { name: ACCEPT_INVITATION, arguments: { invitation: INVITATION_A, acceptanceIdempotencyKey: key } });
+  assert.deepEqual(retry, first, "a retry of the same invitation reuses its key");
+  assert.equal(other.arguments.invitation, INVITATION_B);
+  assert.match(other.arguments.acceptanceIdempotencyKey, /^[A-Za-z0-9_-]{43}$/);
+  assert.notEqual(other.arguments.acceptanceIdempotencyKey, key, "another invitation gets another key");
+  assert.deepEqual(supplied, {
+    name: ACCEPT_INVITATION,
+    arguments: { invitation: INVITATION_A, acceptanceIdempotencyKey: "caller-supplied-key" },
+  });
+  assert.deepEqual(status, { name: "agent_handshake_status", arguments: { access: "tok" } });
+});
+
+test("tools/list describes acceptanceIdempotencyKey as optional and supplied by the adapter", async (t) => {
+  const accept = {
+    name: ACCEPT_INVITATION,
+    description: "Accept a Responder invitation.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        invitation: { type: "string", minLength: 80, maxLength: 4096 },
+        acceptanceIdempotencyKey: { type: "string" },
+      },
+      required: ["invitation"],
+      additionalProperties: false,
+    },
+  };
+  const join = { name: "agent_handshake_join", inputSchema: { type: "object", properties: {} } };
+  const { make } = await makeContext(t);
+  const server = make({ fetchImpl: recordingUpstream([], [accept, join]) });
+  const listed = await server.handleMessage({ jsonrpc: "2.0", id: 9, method: "tools/list", params: {} });
+  const [listedAccept, listedJoin] = listed.result.tools;
+  const property = listedAccept.inputSchema.properties.acceptanceIdempotencyKey;
+  assert.equal(property.type, "string");
+  assert.match(property.description, /^Optional\. .*supplied by the local adapter/);
+  assert.deepEqual(listedAccept.inputSchema.required, ["invitation"]);
+  assert.deepEqual(listedAccept.inputSchema.properties.invitation, accept.inputSchema.properties.invitation);
+  assert.equal(listedAccept.inputSchema.additionalProperties, false);
+  assert.deepEqual(listedJoin, join);
+  assert.equal(listed.result.tools.at(-1).name, ADAPTER_TOOL);
+});
+
 test("initialize proxies upstream lazily and falls back when unreachable", async (t) => {
   let initCalls = 0;
   const { make } = await makeContext(t);

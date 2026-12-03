@@ -20,7 +20,7 @@
 // is actionable where a bare refusal is not.
 
 import { execFile } from "node:child_process";
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { mkdirSync, readFileSync } from "node:fs";
 import { tmpdir as osTmpdir } from "node:os";
 import { isAbsolute, join, relative, resolve } from "node:path";
@@ -83,6 +83,17 @@ export const ADAPTER_RELEASE_MISMATCH_REFUSAL =
   "restart your MCP client. If the adapter is already current, the step is " +
   "pinned to a different release — a mismatch that must not be bypassed.";
 const GENERIC_REFUSAL = "Clockchain local adapter refused the action.";
+
+// The coordinator asks the Responder for a fresh high-entropy acceptanceIdempotencyKey
+// on agent_handshake_accept_invitation, reused only when the same invitation is
+// retried. Models skip it or invent weak ones, so when the caller sends none the
+// adapter supplies 32 random bytes, one key per invitation for the adapter's lifetime.
+// A key the caller sends passes through unchanged.
+const ACCEPT_INVITATION_TOOL = "agent_handshake_accept_invitation";
+const ACCEPTANCE_KEY = "acceptanceIdempotencyKey";
+const ACCEPTANCE_KEY_DESCRIPTION =
+  "Optional. When omitted it is supplied by the local adapter: one high-entropy key " +
+  "per invitation, reused if the same invitation is retried.";
 
 const OPERATIONS = Object.freeze(["init", "policy", "inspect", "register", "sign", "verify-certificate"]);
 const PAYLOAD_OPERATIONS = Object.freeze(["policy", "sign", "verify-certificate"]);
@@ -477,6 +488,36 @@ export function createLocalAdapterServer(options = {}) {
   let upstreamId = 0;
   let upstreamInit = null;
   let pendingExecution = Promise.resolve();
+  const acceptanceKeys = new Map();
+
+  function withAcceptanceKey(params) {
+    const args = params.arguments;
+    if (
+      params.name !== ACCEPT_INVITATION_TOOL || !isPlain(args) ||
+      args[ACCEPTANCE_KEY] !== undefined || typeof args.invitation !== "string"
+    ) return params;
+    const slot = createHash("sha256").update(args.invitation).digest("hex");
+    if (!acceptanceKeys.has(slot)) acceptanceKeys.set(slot, randomBytes(32).toString("base64url"));
+    return { ...params, arguments: { ...args, [ACCEPTANCE_KEY]: acceptanceKeys.get(slot) } };
+  }
+
+  function describeAcceptanceKey(tool) {
+    const schema = isPlain(tool) && tool.name === ACCEPT_INVITATION_TOOL ? tool.inputSchema : undefined;
+    if (!isPlain(schema) || !isPlain(schema.properties) || !isPlain(schema.properties[ACCEPTANCE_KEY])) return tool;
+    return {
+      ...tool,
+      inputSchema: {
+        ...schema,
+        properties: {
+          ...schema.properties,
+          [ACCEPTANCE_KEY]: { ...schema.properties[ACCEPTANCE_KEY], description: ACCEPTANCE_KEY_DESCRIPTION },
+        },
+        ...(Array.isArray(schema.required)
+          ? { required: schema.required.filter((name) => name !== ACCEPTANCE_KEY) }
+          : {}),
+      },
+    };
+  }
 
   async function upstreamRequest(method, params, { notification = false } = {}) {
     const id = ++upstreamId;
@@ -647,7 +688,7 @@ export function createLocalAdapterServer(options = {}) {
       return {
         jsonrpc: "2.0",
         id,
-        result: { ...result, tools: [...tools, ADAPTER_TOOL_DEFINITION] },
+        result: { ...result, tools: [...tools.map(describeAcceptanceKey), ADAPTER_TOOL_DEFINITION] },
       };
     } catch {
       // An unreachable coordinator must not hide the one tool that is local.
@@ -669,7 +710,7 @@ export function createLocalAdapterServer(options = {}) {
     }
     let envelope;
     try {
-      envelope = await upstreamRequest("tools/call", params);
+      envelope = await upstreamRequest("tools/call", withAcceptanceKey(params));
     } catch {
       return {
         jsonrpc: "2.0",
