@@ -108,6 +108,9 @@ export const MAX_SNAPSHOT_BODY_BYTES = 262_144; // 256 KiB
 export const MAX_RESULT_BODY_BYTES = 65_536; // 64 KiB — a certificate is small
 const DEFAULT_WAIT_MS = 25_000;
 const MAX_WAIT_MS = 25_000;
+// How long shutdown() lets connections finish their current response before it
+// closes them anyway.
+const SHUTDOWN_GRACE_MS = 2_000;
 
 // Static serving for the stakeholder audience page (see
 // src/monitor/stakeholder/*). This relay is the only thing already reachable
@@ -1633,7 +1636,12 @@ export async function createRelayServer({
     lastSweepAtMs: startedAtMs,
   };
 
+  let shuttingDown = false;
   const server = createServer((req, res) => {
+    // During shutdown, a connection whose response has finished is idle: close it now.
+    res.on("finish", () => {
+      if (shuttingDown) setImmediate(() => server.closeIdleConnections());
+    });
     dispatch(req, res, relay).catch((error) => {
       if (res.headersSent) {
         res.destroy();
@@ -1652,6 +1660,26 @@ export async function createRelayServer({
       writeJson(res, 500, { ok: false, error: "FAILED" });
     });
   });
+
+  // server.close() alone waits for every connection: a long-poll holds its request
+  // up to MAX_WAIT_MS and a keep-alive client holds its socket after that. shutdown()
+  // answers every waiting long-poll with what it has, closes idle connections, and
+  // closes any still open after SHUTDOWN_GRACE_MS. It resolves once the server is closed.
+  server.shutdown = ({ graceMs = SHUTDOWN_GRACE_MS } = {}) =>
+    new Promise((resolve) => {
+      shuttingDown = true;
+      const force = setTimeout(() => server.closeAllConnections(), graceMs);
+      server.close(() => {
+        clearTimeout(force);
+        resolve();
+      });
+      for (const session of sessions.values()) {
+        for (const waiter of [...session.waiters]) {
+          waiter.finish(messagesAfter(session, waiter.afterSeq));
+        }
+      }
+      server.closeIdleConnections();
+    });
 
   server.on("close", () => {
     for (const session of sessions.values()) {
