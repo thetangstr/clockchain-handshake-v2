@@ -644,6 +644,9 @@ export function createLocalAdapterServer(options = {}) {
       envelope === undefined || envelope.jsonrpc !== "2.0" ||
       (envelope.result === undefined) === (envelope.error === undefined)
     ) invalid();
+    // An operator-file invitation is a private bearer credential. Keep it out
+    // of every model-visible view, including diagnostics and structuredContent.
+    if (suppliedInvitation && JSON.stringify(envelope).includes(suppliedInvitation)) refuseConsent();
     return envelope;
   }
 
@@ -851,7 +854,7 @@ export function createLocalAdapterServer(options = {}) {
         params = { ...params, arguments: { ...params.arguments, invitation } };
         if (previewsInvitation || !previews.has(invitation)) {
           const preview = await upstreamRequest("tools/call", { name: STATUS, arguments: { invitation } });
-          if (preview.error || preview.result?.isError) return { ...preview, id };
+          if (preview.error || preview.result?.isError) refuseConsent();
           const record = responseRecord(preview);
           requireTerms(record.terms);
           if (!UUID.test(record.sessionId)) refuseConsent();
@@ -862,6 +865,7 @@ export function createLocalAdapterServer(options = {}) {
         }
       }
       envelope = await upstreamRequest("tools/call", withAcceptanceKey(params));
+      if (accepts && suppliedInvitation && (envelope.error || envelope.result?.isError)) refuseConsent();
       if (accepts && !envelope.error && !envelope.result?.isError) {
         const result = responseRecord(envelope);
         requireTerms(result.terms);
