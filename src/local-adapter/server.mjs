@@ -79,14 +79,18 @@ const GENERIC_REFUSAL = "Clockchain local adapter refused the action.";
 
 // The coordinator asks the Responder for a fresh high-entropy acceptanceIdempotencyKey
 // on agent_handshake_accept_invitation, reused only when the same invitation is
-// retried. Models skip it or invent weak ones, so when the caller sends none the
-// adapter supplies 32 random bytes, one key per invitation for the adapter's lifetime.
-// A key the caller sends passes through unchanged.
+// retried. A model without a source of randomness may skip it or invent a guessable
+// one, and anyone holding the pasted invitation could then resume that claim. So the
+// adapter always sends its own key, 32 random bytes, kept per invitation for the
+// adapter's lifetime. A key the caller passes is used only as a label: the same
+// invitation and label get the same adapter key on a retry.
 const ACCEPT_INVITATION_TOOL = "agent_handshake_accept_invitation";
 const ACCEPTANCE_KEY = "acceptanceIdempotencyKey";
 const ACCEPTANCE_KEY_DESCRIPTION =
-  "Optional. When omitted it is supplied by the local adapter: one high-entropy key " +
-  "per invitation, reused if the same invitation is retried.";
+  "Optional. The local adapter always supplies the key that is sent: one high-entropy " +
+  "key per invitation, reused when the same invitation is retried with the same value " +
+  "here, which is used only as a label. Reuse lasts one adapter process: after a " +
+  "restart a retry gets a new key and the server refuses it.";
 
 const OPERATIONS = Object.freeze(["init", "policy", "inspect", "register", "sign", "verify-certificate"]);
 const PAYLOAD_OPERATIONS = Object.freeze(["policy", "sign", "verify-certificate"]);
@@ -537,10 +541,10 @@ export function createLocalAdapterServer(options = {}) {
   function withAcceptanceKey(params) {
     const args = params.arguments;
     if (
-      params.name !== ACCEPT_INVITATION_TOOL || !isPlain(args) ||
-      args[ACCEPTANCE_KEY] !== undefined || typeof args.invitation !== "string"
+      params.name !== ACCEPT_INVITATION_TOOL || !isPlain(args) || typeof args.invitation !== "string"
     ) return params;
-    const slot = createHash("sha256").update(args.invitation).digest("hex");
+    const label = typeof args[ACCEPTANCE_KEY] === "string" ? args[ACCEPTANCE_KEY] : "";
+    const slot = createHash("sha256").update(`${args.invitation}\0${label}`).digest("hex");
     if (!acceptanceKeys.has(slot)) acceptanceKeys.set(slot, randomBytes(32).toString("base64url"));
     return { ...params, arguments: { ...args, [ACCEPTANCE_KEY]: acceptanceKeys.get(slot) } };
   }
