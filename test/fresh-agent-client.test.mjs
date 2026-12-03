@@ -152,25 +152,49 @@ function roleResult(role) {
   };
 }
 
+test("fresh client auth defaults to isolated API keys and only uses a native login on explicit opt-in", async () => {
+  const { resolveFreshClientAuth } = await import("../src/testing/fresh-agent-client.mjs");
+  const env = { HOME: "/user", OPENAI_API_KEY: "codex-key", ANTHROPIC_API_KEY: "claude-key", CLAUDE_CONFIG_DIR: "/login/claude" };
+  assert.equal(resolveFreshClientAuth("codex", env).credentials.OPENAI_API_KEY, "codex-key");
+  assert.equal(resolveFreshClientAuth("claude", env).loginProfile, undefined);
+  for (const client of ["codex", "claude"]) {
+    assert.throws(() => resolveFreshClientAuth(client, { HOME: "/user" }), (e) => freshAgentFailureStage(e) === "client-auth:" + client);
+    const native = resolveFreshClientAuth(client, { ...env, CLOCKCHAIN_FRESH_AGENT_AUTH: "cli-login" });
+    assert.deepEqual(native.credentials, {});
+    assert.equal(native.loginProfile, client === "codex" ? "/user/.codex" : "/login/claude");
+  }
+  assert.throws(() => resolveFreshClientAuth("codex", { ...env, CLOCKCHAIN_FRESH_AGENT_AUTH: "typo" }));
+});
+
+test("native login checks and launch flags preserve auth isolation and never register persistent MCP entries", () => {
+  const input = { manifestDigest: DIGEST, prompt: "hello", workspace: "/tmp/native", nativeLogin: true };
+  const codex = buildClientCommands({ ...input, client: "codex" });
+  assert.deepEqual(codex.configure[0].args, ["login", "status"]);
+  for (const arg of ["--ignore-user-config", "read-only", "shell_tool", "apps", "plugins", "hooks", "memories", "project_doc_max_bytes=0", "skills.include_instructions=false", "skills.bundled.enabled=false", "skill_search"])
+    assert.ok(codex.launch.args.includes(arg), arg);
+  const claude = buildClientCommands({ ...input, client: "claude" });
+  assert.deepEqual(claude.configure[0].args, ["auth", "status", "--json"]);
+  assert.equal(claude.launch.args[claude.launch.args.indexOf("--tools") + 1], "");
+  assert.ok(claude.launch.args.includes("--strict-mcp-config"));
+  assert.ok(!claude.launch.args[claude.launch.args.indexOf("--allowedTools") + 1].includes("Read("));
+});
+
 test("builds exact endpoint configuration for Codex and Claude Code", () => {
   assert.equal(VERIFIED_HELPER_BOOTSTRAP.includes(","), false);
   assert.equal(VERIFIED_HELPER_BOOTSTRAP.includes("'"), false);
   const codex = buildClientCommands({ client: "codex", manifestDigest: DIGEST, prompt: "hello", workspace: "/tmp/a" });
   const claude = buildClientCommands({ client: "claude", manifestDigest: DIGEST, prompt: "hello", workspace: "/tmp/b" });
-  assert.equal(codex.configure.length, 2);
-  assert.deepEqual(codex.configure[0].args, ["mcp", "add", "clockchain-handshake", "--url", CLOCKCHAIN_HANDSHAKE_MCP_URL]);
-  assert.deepEqual(codex.configure[1].args, ["mcp", "add", "clockchain-local-adapter", "--", process.execPath, "/tmp/a/.clockchain-adapter/mcp-server.cjs"]);
-  assert.deepEqual(claude.configure.map((command) => command.args), [
-    ["mcp", "add", "--transport", "http", "--scope", "user", "clockchain-handshake", CLOCKCHAIN_HANDSHAKE_MCP_URL],
-  ]);
+  assert.deepEqual(codex.configure[0].args, ["--version"]);
+  assert.deepEqual(claude.configure[0].args, ["--version"]);
   assert.deepEqual(codex.launch.args, [
-    "exec", "--skip-git-repo-check", "--strict-config", "--ignore-rules", "--ephemeral",
+    "exec", "--skip-git-repo-check", "--strict-config", "--ignore-rules", "--ephemeral", "--ignore-user-config",
     "--sandbox", "workspace-write", "--config", 'approval_policy="never"',
+    "--config", `mcp_servers.clockchain-handshake.url="${CLOCKCHAIN_HANDSHAKE_MCP_URL}"`,
+    "--config", `mcp_servers.clockchain-local-adapter.command=${JSON.stringify(process.execPath)}`,
+    "--config", 'mcp_servers.clockchain-local-adapter.args=["/tmp/a/.clockchain-adapter/mcp-server.cjs"]',
     "--config", 'mcp_servers.clockchain-local-adapter.tools.authorize_local_action.approval_mode="approve"',
     "--config", "sandbox_workspace_write.network_access=true", "--json", "--cd", "/tmp/a", "-",
   ]);
-  const codexConfigFlags = codex.launch.args.filter((arg) => arg.startsWith("mcp_servers."));
-  assert.deepEqual(codexConfigFlags, ['mcp_servers.clockchain-local-adapter.tools.authorize_local_action.approval_mode="approve"']);
   assert.equal(codex.launch.args.some((arg) => arg.includes("default_tools_approval_mode")), false);
   assert.equal(codex.launch.args.some((arg) => arg.includes("dangerously-bypass")), false);
   assert.equal(codex.launch.input, "hello");
@@ -406,10 +430,9 @@ test("preloads the digest-verified manifest and helper into both workspaces befo
     `${AGENT_HANDSHAKE_RELEASE_ASSET_PREFIX}manifest.json`,
     `${AGENT_HANDSHAKE_RELEASE_ASSET_PREFIX}clockchain-agent-handshake.cjs`,
   ]);
-  assert.deepEqual(events.slice(0, 5), [
+  assert.deepEqual(events.slice(0, 4), [
     `fetch:${AGENT_HANDSHAKE_RELEASE_ASSET_PREFIX}manifest.json`,
     `fetch:${AGENT_HANDSHAKE_RELEASE_ASSET_PREFIX}clockchain-agent-handshake.cjs`,
-    "configure:codex",
     "configure:codex",
     "configure:claude",
   ]);
@@ -593,6 +616,63 @@ function failingRunOptions(parent, fixture, overrides = {}) {
   };
 }
 
+test("native auth uses separate workspaces and reports an unavailable profile before any model is launched", async (t) => {
+  const parent = await mkdtemp(join(tmpdir(), "fresh-agent-native-auth-"));
+  t.after(() => rm(parent, { recursive: true, force: true }));
+  const configured = [];
+  let launches = 0;
+  const stage = await failureStageOf(runFreshAgentHandshake(failingRunOptions(parent, releaseFixture(), {
+    loginProfiles: { initiator: "/profile/codex", responder: "/profile/claude" },
+    modelEnvironment: { initiator: {}, responder: {} },
+    configureClient: async (entry) => {
+      configured.push(entry);
+      if (entry.client === "claude") throw new Error("private profile detail");
+    },
+    spawnProcess: () => { launches++; },
+  })));
+  assert.equal(stage, "client-auth:claude");
+  assert.equal(launches, 0);
+  const [codex, claude] = configured;
+  assert.equal(codex.env.CODEX_HOME, "/profile/codex");
+  assert.equal(codex.env.HOME, codex.room.home);
+  assert.equal(claude.env.CLAUDE_CONFIG_DIR, "/profile/claude");
+  assert.equal(claude.env.HOME, process.env.HOME);
+  assert.equal(claude.env.OPENAI_API_KEY, undefined);
+  assert.equal(codex.env.ANTHROPIC_API_KEY, undefined);
+  assert.notEqual(codex.room.workspace, claude.room.workspace);
+  assert.notEqual(codex.env.TMPDIR, claude.env.TMPDIR);
+  assert.deepEqual(await readdir(parent), []);
+});
+
+test("a signed-in Codex home with global instructions cannot start a fresh run", async (t) => {
+  const parent = await mkdtemp(join(tmpdir(), "fresh-agent-native-rules-"));
+  t.after(() => rm(parent, { recursive: true, force: true }));
+  for (const filename of ["AGENTS.md", "AGENTS.override.md"]) {
+    await writeFile(join(parent, filename), "personal context");
+    const stage = await failureStageOf(runFreshAgentHandshake(failingRunOptions(parent, releaseFixture(), {
+      loginProfiles: { initiator: parent },
+      modelEnvironment: { initiator: {}, responder: {} },
+      configureClient: () => assert.fail("must stop before launching any CLI"),
+    })));
+    assert.equal(stage, "client-auth:codex:profile-instructions");
+    await rm(join(parent, filename));
+  }
+});
+
+test("a mismatched manifest or absent Research roots identifies the failed gate before contacting the coordinator", async (t) => {
+  const parent = await mkdtemp(join(tmpdir(), "fresh-agent-release-gate-"));
+  t.after(() => rm(parent, { recursive: true, force: true }));
+  const fixture = releaseFixture();
+  let contacted = false;
+  for (const [digest, expected] of [["a".repeat(64), "manifest-digest"], [fixture.manifestDigest, "host-roots"]]) {
+    const options = failingRunOptions(parent, fixture, { contractClientFactory: () => { contacted = true; } });
+    options.release.research = { manifestDigest: digest, hostRoots: [] };
+    assert.equal(await failureStageOf(runFreshAgentHandshake(options)), `release-agreement:${expected}`);
+  }
+  assert.equal(contacted, false);
+  assert.deepEqual(await readdir(parent), []);
+});
+
 async function failureStageOf(promise) {
   return promise.then(() => null, (error) => {
     assert.match(error.message, /^Fresh agent compatibility check failed safely\.$/);
@@ -700,7 +780,7 @@ test("the canary script prints only the safe line and a fixed stage code on fail
   const result = spawnSync(process.execPath, [script], { encoding: "utf8", env: { PATH: process.env.PATH } });
   assert.equal(result.status, 1);
   assert.equal(result.stdout, "");
-  assert.equal(result.stderr, "Fresh agent compatibility check failed safely.\nstage: script-setup\n");
+  assert.equal(result.stderr, "Fresh agent compatibility check failed safely.\nstage: client-auth:codex\n");
 });
 
 test("refuses to launch either client when pinned asset preload fails", async (t) => {
@@ -940,8 +1020,8 @@ test("starts the Responder only after the Initiator emits its actual one-time in
     timeoutMs: 2_000
   }), /Fresh agent compatibility check failed safely\./);
   assert.equal(calls.filter((entry) => entry.file).length, 2);
-  assert.deepEqual(calls.slice(0, 3), [{ configure: "codex" }, { configure: "codex" }, { configure: "claude" }]);
-  assert.equal(calls[3].file, "codex");
+  assert.deepEqual(calls.slice(0, 2), [{ configure: "codex" }, { configure: "claude" }]);
+  assert.equal(calls[2].file, "codex");
   assert.equal(calls.find((entry) => entry.role === "initiator" && entry.input !== undefined).input, "init prompt");
   assert.equal(calls.find((entry) => entry.file === "claude").args.join(" ").includes(INVITATION), false);
   const responderInput = calls.find((entry) => entry.role === "responder" && entry.input !== undefined).input;
@@ -1514,7 +1594,7 @@ test("runCodexAdapterPreflight cannot pass from a stale marker when the child ne
   assert.equal(report.probes[0].observed, "not_attempted");
 });
 
-test("runCodexAdapterPreflight fails when configure cannot register the adapter server", async (t) => {
+test("runCodexAdapterPreflight fails when the client executable is unavailable", async (t) => {
   const parent = await mkdtemp(join(tmpdir(), "fresh-agent-codex-preflight-cfg-"));
   t.after(() => rm(parent, { recursive: true, force: true }));
   const spawnProcess = () => {
@@ -1548,7 +1628,7 @@ test("runCodexAdapterPreflight kills the detached process group and fails on a h
     child.stderr.destroy = () => {};
     child.kill = (signal) => { kills.push(signal); };
     // Configure children exit cleanly; the exec child never closes.
-    if (args[0] === "mcp") queueMicrotask(() => child.emit("close", 0, null));
+    if (args[0] === "--version") queueMicrotask(() => child.emit("close", 0, null));
     return child;
   };
   const report = await runCodexAdapterPreflight({
