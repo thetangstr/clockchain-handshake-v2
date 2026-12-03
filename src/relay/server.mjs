@@ -321,6 +321,9 @@ function createSessionState(sessionId, journalPath, appendJournal) {
     inFlight: 0,
     // Last request that named this session (journal mtime after a restart).
     lastActivityAtMs: 0,
+    // The journal ends in a partial line (a write cut mid-line); the next append
+    // starts with "\n" so it is not glued to that line and lost with it.
+    journalNeedsNewline: false,
   };
 }
 
@@ -516,6 +519,7 @@ async function replayJournal(session) {
     }
     applyJournalRecord(session, record);
   }
+  session.journalNeedsNewline = raw.length > 0 && !raw.endsWith("\n");
 }
 
 // A journal with content. An empty file is what a create whose first append failed
@@ -583,11 +587,12 @@ function defaultAppendJournal(journalPath, line) {
 // Callers must hold the session's lock (withSessionLock), or own a session
 // that is not yet in the sessions map, so appends for one journal never
 // overlap and land in the order their state changes are applied.
-function appendJournalLine(session, record) {
-  return session.appendJournal(
+async function appendJournalLine(session, record) {
+  await session.appendJournal(
     session.journalPath,
-    `${JSON.stringify(record)}\n`,
+    `${session.journalNeedsNewline ? "\n" : ""}${JSON.stringify(record)}\n`,
   );
+  session.journalNeedsNewline = false;
 }
 
 // Every mutation of a session's state runs through this per-session queue:
@@ -843,7 +848,7 @@ async function handlePostMessage(req, sessions, sessionId, now) {
   });
 }
 
-async function handleGetMessages(req, sessions, sessionId, url) {
+async function handleGetMessages(req, sessions, sessionId, url, shuttingDown) {
   const session = requireSession(sessions, sessionId);
 
   const afterParam = url.searchParams.get("after") ?? "0";
@@ -863,7 +868,8 @@ async function handleGetMessages(req, sessions, sessionId, url) {
       { status: 400 },
     );
   }
-  waitMs = Math.min(waitMs, MAX_WAIT_MS);
+  // A long-poll that starts while the relay shuts down answers at once.
+  waitMs = shuttingDown ? 0 : Math.min(waitMs, MAX_WAIT_MS);
 
   const messages = await waitForMessages(session, afterSeq, waitMs, req);
   return { messages };
@@ -1528,7 +1534,7 @@ async function dispatch(req, res, relay) {
     }
 
     if (method === "GET" && segments.length === 4 && segments[3] === "messages") {
-      const result = await handleGetMessages(req, sessions, sessionId, url);
+      const result = await handleGetMessages(req, sessions, sessionId, url, relay.shuttingDown);
       writeJson(res, 200, { ok: true, ...result });
       return;
     }
@@ -1634,14 +1640,22 @@ export async function createRelayServer({
     now: () => clock.read(),
     retentionMs,
     lastSweepAtMs: startedAtMs,
+    shuttingDown: false,
   };
 
-  let shuttingDown = false;
+  // Requests whose handler has not finished. server.close() waits for connections,
+  // not handlers, so shutdown() also waits for this to empty: a handler may still be
+  // appending to a journal (a create writes before its session is in the map).
+  const handlers = new Set();
+  const idleWaiters = [];
+  const handlersSettled = () => (handlers.size === 0
+    ? Promise.resolve()
+    : new Promise((resolve) => idleWaiters.push(resolve)));
   const server = createServer((req, res) => {
-    // During shutdown, a connection whose response has finished is idle: close it now.
-    res.on("finish", () => {
-      if (shuttingDown) setImmediate(() => server.closeIdleConnections());
-    });
+    // During shutdown a response closes its connection, so a keep-alive client sends
+    // no follow-up on a socket that is about to close.
+    if (relay.shuttingDown) res.shouldKeepAlive = false;
+    handlers.add(res);
     dispatch(req, res, relay).catch((error) => {
       if (res.headersSent) {
         res.destroy();
@@ -1658,28 +1672,35 @@ export async function createRelayServer({
       // Never leak a stack trace to a client; an unclassified failure is
       // reported generically.
       writeJson(res, 500, { ok: false, error: "FAILED" });
+    }).finally(() => {
+      handlers.delete(res);
+      if (handlers.size === 0) idleWaiters.splice(0).forEach((resolve) => resolve());
     });
   });
 
   // server.close() alone waits for every connection: a long-poll holds its request
   // up to MAX_WAIT_MS and a keep-alive client holds its socket after that. shutdown()
-  // answers every waiting long-poll with what it has, closes idle connections, and
-  // closes any still open after SHUTDOWN_GRACE_MS. It resolves once the server is closed.
-  server.shutdown = ({ graceMs = SHUTDOWN_GRACE_MS } = {}) =>
-    new Promise((resolve) => {
-      shuttingDown = true;
-      const force = setTimeout(() => server.closeAllConnections(), graceMs);
-      server.close(() => {
-        clearTimeout(force);
-        resolve();
-      });
-      for (const session of sessions.values()) {
-        for (const waiter of [...session.waiters]) {
-          waiter.finish(messagesAfter(session, waiter.afterSeq));
-        }
+  // marks every unanswered response Connection: close, answers every waiting
+  // long-poll with what it has, closes idle connections, and closes any still open
+  // after SHUTDOWN_GRACE_MS. It resolves once the server is closed and no handler is
+  // still running, so no journal append is cut off by the process exiting.
+  server.shutdown = async ({ graceMs = SHUTDOWN_GRACE_MS } = {}) => {
+    relay.shuttingDown = true;
+    for (const res of handlers) {
+      if (!res.headersSent) res.shouldKeepAlive = false;
+    }
+    const force = setTimeout(() => server.closeAllConnections(), graceMs);
+    const closed = new Promise((resolve) => server.close(() => resolve()));
+    for (const session of sessions.values()) {
+      for (const waiter of [...session.waiters]) {
+        waiter.finish(messagesAfter(session, waiter.afterSeq));
       }
-      server.closeIdleConnections();
-    });
+    }
+    server.closeIdleConnections();
+    await closed;
+    clearTimeout(force);
+    await handlersSettled();
+  };
 
   server.on("close", () => {
     for (const session of sessions.values()) {

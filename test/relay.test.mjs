@@ -4,7 +4,7 @@
 // test/relay-client.test.mjs for that).
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
-import { mkdtemp, rm } from "node:fs/promises";
+import { appendFile, mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -188,6 +188,33 @@ test("journal restart: prior messages are readable and seq continues after recon
   );
   assert.equal(next.status, 201);
   assert.equal(next.body.seq, "2");
+});
+
+// A write cut mid-line (a kill during an append) leaves the journal without its final
+// newline. The next append after a restart must start a fresh line, or it is glued to
+// the partial one and lost on the following replay.
+test("journal restart after a cut write: the next append starts a fresh line", async (t) => {
+  const dir = await temporaryDirectory(t);
+  const sessionId = "partial-line-session";
+  const journalPath = join(dir, `${sessionId}.jsonl`);
+  let server = await createRelayServer({ stateDir: dir });
+  let baseUrl = `http://127.0.0.1:${await listen(server)}`;
+  assert.equal((await postJson(`${baseUrl}/v1/sessions`, { sessionId })).status, 201);
+  assert.equal((await postJson(`${baseUrl}/v1/sessions/${sessionId}/messages`, rawEnvelope({ sessionId, seq: "1" }))).status, 201);
+  await new Promise((resolve) => server.close(resolve));
+  await appendFile(journalPath, '{"type":"message","envelope":{"sessionId":"partial-li');
+
+  server = await createRelayServer({ stateDir: dir });
+  baseUrl = `http://127.0.0.1:${await listen(server)}`;
+  assert.equal((await postJson(`${baseUrl}/v1/sessions/${sessionId}/messages`, rawEnvelope({ sessionId, seq: "2" }))).status, 201);
+  await new Promise((resolve) => server.close(resolve));
+
+  server = await createRelayServer({ stateDir: dir });
+  baseUrl = `http://127.0.0.1:${await listen(server)}`;
+  t.after(() => new Promise((resolve) => server.close(resolve)));
+  const replayed = await getJson(`${baseUrl}/v1/sessions/${sessionId}/messages?after=0&waitMs=0`);
+  assert.deepEqual(replayed.body.messages.map((envelope) => envelope.seq), ["1", "2"]);
+  assert.ok((await readFile(journalPath, "utf8")).endsWith("\n"));
 });
 
 test("oversize message body is refused with a named reason", async (t) => {
