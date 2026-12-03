@@ -106,9 +106,12 @@ initiator flow, all through MCP tool calls:
    locally verifies the certificate. Done.
 
 The responder flow mirrors it: `agent_handshake_accept_invitation` with the
-invitation string, then the same loop. If you omit `acceptanceIdempotencyKey`,
-the adapter supplies a high-entropy one and reuses it if you retry the same
-invitation.
+invitation string, then the same loop. The adapter always supplies the
+`acceptanceIdempotencyKey` that is sent: 32 random bytes per invitation, reused
+if you retry the same invitation. A key you pass is only a label for which
+adapter key to reuse, so a guessable key never reaches the server. Reuse lasts
+one adapter process: after a restart a retry gets a new key, and the server
+refuses it as before.
 
 ## Why this is safe
 
