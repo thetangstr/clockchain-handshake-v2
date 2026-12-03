@@ -6,12 +6,11 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
 
-import { freshAgentFailureStage, runFreshAgentHandshake } from "../src/testing/fresh-agent-client.mjs";
+import { freshAgentFailureStage, resolveFreshClientAuth, runFreshAgentHandshake } from "../src/testing/fresh-agent-client.mjs";
 import { monitorSession } from "../src/testing/fresh-agent-monitor.mjs";
 
 const execFileAsync = promisify(execFile);
 const SAFE_ERROR = "Fresh agent compatibility check failed safely.\n";
-const SHA256 = /^[0-9a-f]{64}$/;
 
 function value(name) {
   const result = process.env[name];
@@ -20,23 +19,18 @@ function value(name) {
 }
 
 function roots(name) {
-  const result = value(name).split(",");
-  if (result.length < 1 || result.length > 2 || result.some((entry) => !SHA256.test(entry))) throw new Error("invalid");
-  return result;
+  return process.env[name]?.split(",") ?? [];
 }
 
-function credentialFor(client) {
-  const key = client === "codex" ? "OPENAI_API_KEY" : "ANTHROPIC_API_KEY";
-  return { [key]: value(key) };
-}
-
-async function configureClient({ command, env }) {
-  await execFileAsync(command.file, command.args, {
+async function configureClient({ command, env, room }) {
+  const { stdout } = await execFileAsync(command.file, command.args, {
     env,
+    cwd: room.workspace,
     maxBuffer: 64 * 1024,
     timeout: 30_000,
     windowsHide: true,
   });
+  if (command.args[0] === "auth" && JSON.parse(stdout).loggedIn !== true) throw new Error("invalid");
 }
 
 // The monitor URL must be a session-scoped relay template such as
@@ -57,6 +51,8 @@ async function main() {
     initiator: process.env.CLOCKCHAIN_INITIATOR_CLIENT ?? "codex",
     responder: process.env.CLOCKCHAIN_RESPONDER_CLIENT ?? "claude",
   };
+  const initiator = resolveFreshClientAuth(clients.initiator, process.env);
+  const responder = resolveFreshClientAuth(clients.responder, process.env);
   const ownsParent = process.env.CLOCKCHAIN_FRESH_AGENT_PARENT === undefined;
   const parent = process.env.CLOCKCHAIN_FRESH_AGENT_PARENT ?? await mkdtemp(join(tmpdir(), "clockchain-fresh-agent-"));
   try {
@@ -64,19 +60,20 @@ async function main() {
       clients,
       configureClient,
       modelEnvironment: {
-        initiator: credentialFor(clients.initiator),
-        responder: credentialFor(clients.responder),
+        initiator: initiator.credentials,
+        responder: responder.credentials,
       },
+      loginProfiles: { initiator: initiator.loginProfile, responder: responder.loginProfile },
       monitor,
       parent,
       prompts: { initiator: prompts.initiator, responder: prompts.responder },
       release: {
         mcp: {
-          manifestDigest: value("CLOCKCHAIN_MCP_RELEASE_MANIFEST_DIGEST"),
+          manifestDigest: process.env.CLOCKCHAIN_MCP_RELEASE_MANIFEST_DIGEST,
           hostRoots: roots("CLOCKCHAIN_MCP_HOST_ROOT_FINGERPRINTS"),
         },
         research: {
-          manifestDigest: value("CLOCKCHAIN_RESEARCH_RELEASE_MANIFEST_DIGEST"),
+          manifestDigest: process.env.CLOCKCHAIN_RESEARCH_RELEASE_MANIFEST_DIGEST,
           hostRoots: roots("CLOCKCHAIN_RESEARCH_HOST_ROOT_FINGERPRINTS"),
         },
       },

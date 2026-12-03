@@ -126,9 +126,11 @@ function safeArg(value) {
 }
 
 function validateRoots(value) {
-  if (!Array.isArray(value) || value.length < 1 || value.length > 2 || value.some((entry) => !SHA256.test(entry))) fail();
+  if (!Array.isArray(value) || value.length < 1 || value.length > 2 || value.some((entry) => !SHA256.test(entry))) {
+    throw stagedFailure("release-agreement:host-roots");
+  }
   const roots = [...value].sort();
-  if (new Set(roots).size !== roots.length) fail();
+  if (new Set(roots).size !== roots.length) throw stagedFailure("release-agreement:host-roots");
   return roots;
 }
 
@@ -136,10 +138,12 @@ export function validateReleaseAgreement(value) {
   const input = exactObject(value, ["mcp", "research"]);
   const mcp = exactObject(input.mcp, ["hostRoots", "manifestDigest"]);
   const research = exactObject(input.research, ["hostRoots", "manifestDigest"]);
-  if (!SHA256.test(mcp.manifestDigest) || mcp.manifestDigest !== research.manifestDigest) fail();
+  if (!SHA256.test(mcp.manifestDigest) || mcp.manifestDigest !== research.manifestDigest) {
+    throw stagedFailure("release-agreement:manifest-digest");
+  }
   const left = validateRoots(mcp.hostRoots);
   const right = validateRoots(research.hostRoots);
-  if (JSON.stringify(left) !== JSON.stringify(right)) fail();
+  if (JSON.stringify(left) !== JSON.stringify(right)) throw stagedFailure("release-agreement:host-roots");
   return Object.freeze({ manifestDigest: mcp.manifestDigest, hostRoots: Object.freeze(left) });
 }
 
@@ -675,7 +679,29 @@ export function validateHelperCommand({ argv, kind, manifestDigest, workspace } 
   fail();
 }
 
-export function buildClientCommands({ client, manifestDigest, prompt, workspace } = {}) {
+// Authentication is selected before a run can contact the coordinator. Native
+// profiles carry only a directory name; the corresponding CLI owns its login.
+export function resolveFreshClientAuth(client, environment) {
+  cleanClient(client);
+  try {
+    const mode = environment.CLOCKCHAIN_FRESH_AGENT_AUTH ?? "api-key";
+    if (mode === "cli-login") {
+      const profile = client === "codex"
+        ? environment.CODEX_HOME ?? join(absolute(environment.HOME), ".codex")
+        : environment.CLAUDE_CONFIG_DIR ?? join(absolute(environment.HOME), ".claude");
+      return { credentials: {}, loginProfile: absolute(profile) };
+    }
+    if (mode !== "api-key") fail();
+    const key = client === "codex" ? "OPENAI_API_KEY" : "ANTHROPIC_API_KEY";
+    const secret = environment[key];
+    if (typeof secret !== "string" || secret.length === 0) fail();
+    return { credentials: client === "codex" ? { [key]: secret, CODEX_API_KEY: secret } : { [key]: secret } };
+  } catch {
+    throw stagedFailure(`client-auth:${client}`);
+  }
+}
+
+export function buildClientCommands({ client, manifestDigest, prompt, workspace, nativeLogin = false } = {}) {
   const clean = cleanClient(client);
   const cwd = absolute(workspace);
   if (!SHA256.test(manifestDigest)) fail();
@@ -683,36 +709,32 @@ export function buildClientCommands({ client, manifestDigest, prompt, workspace 
   const adapterServerPath = join(cwd, ".clockchain-adapter", "mcp-server.cjs");
   if (clean === "codex") {
     return Object.freeze({
-      configure: Object.freeze([
-        Object.freeze({
-          args: Object.freeze(["mcp", "add", "clockchain-handshake", "--url", CLOCKCHAIN_HANDSHAKE_MCP_URL]),
-          file: "codex",
-        }),
-        Object.freeze({
-          args: Object.freeze(["mcp", "add", ADAPTER_MCP_SERVER, "--", process.execPath, adapterServerPath]),
-          file: "codex",
-        }),
-      ]),
+      configure: Object.freeze([{ file: "codex", args: Object.freeze(nativeLogin ? ["login", "status"] : ["--version"]) }]),
       launch: Object.freeze({
         args: Object.freeze([
           "exec", "--skip-git-repo-check", "--strict-config", "--ignore-rules", "--ephemeral",
-          "--sandbox", "workspace-write", "--config", 'approval_policy="never"',
+          "--ignore-user-config",
+          ...(nativeLogin ? [
+            "--disable", "apps", "--disable", "plugins", "--disable", "hooks",
+            "--disable", "memories", "--disable", "shell_tool", "--disable", "skill_search",
+            "--config", "project_doc_max_bytes=0", "--config", "skills.include_instructions=false",
+            "--config", "skills.bundled.enabled=false",
+          ] : []),
+          "--sandbox", nativeLogin ? "read-only" : "workspace-write", "--config", 'approval_policy="never"',
+          "--config", `mcp_servers.clockchain-handshake.url=${JSON.stringify(CLOCKCHAIN_HANDSHAKE_MCP_URL)}`,
+          "--config", `mcp_servers.${ADAPTER_MCP_SERVER}.command=${JSON.stringify(process.execPath)}`,
+          "--config", `mcp_servers.${ADAPTER_MCP_SERVER}.args=${JSON.stringify([adapterServerPath])}`,
           "--config", `mcp_servers.${ADAPTER_MCP_SERVER}.tools.${ADAPTER_MCP_TOOL}.approval_mode="approve"`,
-          "--config", "sandbox_workspace_write.network_access=true", "--json", "--cd", cwd, "-",
+          ...(nativeLogin ? [] : ["--config", "sandbox_workspace_write.network_access=true"]), "--json", "--cd", cwd, "-",
         ]),
         file: "codex",
         input: prompt,
-        limitation: "Codex workspace-write does not provide literal command-pattern enforcement.",
+        limitation: nativeLogin ? null : "Codex workspace-write does not provide literal command-pattern enforcement.",
       }),
     });
   }
   return Object.freeze({
-    configure: Object.freeze([
-      Object.freeze({
-        args: Object.freeze(["mcp", "add", "--transport", "http", "--scope", "user", "clockchain-handshake", CLOCKCHAIN_HANDSHAKE_MCP_URL]),
-        file: "claude",
-      }),
-    ]),
+    configure: Object.freeze([{ file: "claude", args: Object.freeze(nativeLogin ? ["auth", "status", "--json"] : ["--version"]) }]),
     launch: Object.freeze({
       args: Object.freeze([
         // No --bare: current Claude CLI disables OAuth credential reads under
@@ -721,6 +743,7 @@ export function buildClientCommands({ client, manifestDigest, prompt, workspace 
         // including --mcp-config. Isolation comes from the disposable
         // HOME/CLAUDE_CONFIG_DIR plus --strict-mcp-config/--setting-sources.
         "--print", "--disable-slash-commands", "--no-chrome",
+        ...(nativeLogin ? ["--restricted", "--tools", "", "--settings", '{"disableAllHooks":true}'] : []),
         "--strict-mcp-config", "--mcp-config", JSON.stringify({
           mcpServers: {
             "clockchain-handshake": { type: "http", url: CLOCKCHAIN_HANDSHAKE_MCP_URL },
@@ -737,7 +760,7 @@ export function buildClientCommands({ client, manifestDigest, prompt, workspace 
         "--verbose",
         "--allowedTools", CLOCKCHAIN_HANDSHAKE_TOOLS
           .map((tool) => `mcp__clockchain-handshake__${tool}`)
-          .concat(claudeAdapterTools())
+          .concat(nativeLogin ? [ADAPTER_APPROVAL_TOOL] : claudeAdapterTools())
           .join(","),
       ]),
       file: "claude",
@@ -1317,7 +1340,7 @@ export function responderPrompt(template, value) {
     .replace(RESPONDER_ACCEPTANCE_KEY_PLACEHOLDER, acceptanceKey);
 }
 
-function childEnvironment(room, credentials, { adapterBin } = {}) {
+function childEnvironment(room, credentials, { adapterBin, client, loginProfile } = {}) {
   if (credentials === null || typeof credentials !== "object" || Array.isArray(credentials)) fail();
   for (const [key, value] of Object.entries(credentials)) {
     if (!/^[A-Z][A-Z0-9_]*$/.test(key) || typeof value !== "string" || value.length === 0) fail();
@@ -1325,11 +1348,19 @@ function childEnvironment(room, credentials, { adapterBin } = {}) {
   const path = adapterBin === undefined
     ? process.env.PATH ?? "/usr/bin:/bin"
     : `${descendant(room.workspace, adapterBin)}:${process.env.PATH ?? "/usr/bin:/bin"}`;
+  const native = loginProfile !== undefined;
+  if (native && Object.keys(credentials).length > 0) fail();
+  // On macOS Claude's own login lookup needs the OS home and user identity.
+  // Fresh workspaces, run state and tmp directories remain role-specific.
+  const nativeClaude = native && client === "claude";
   return Object.freeze({
     ...credentials,
-    CODEX_HOME: room.home,
-    HOME: room.home,
-    CLAUDE_CONFIG_DIR: join(room.home, ".claude"),
+    CODEX_HOME: native && client === "codex" ? absolute(loginProfile) : room.home,
+    HOME: nativeClaude ? absolute(process.env.HOME) : room.home,
+    CLAUDE_CONFIG_DIR: nativeClaude ? absolute(loginProfile) : join(room.home, ".claude"),
+    ...(nativeClaude ? { CLAUDE_CODE_DISABLE_AUTO_MEMORY: "1", CLAUDE_CODE_DISABLE_CLAUDE_MDS: "1" } : {}),
+    ...(nativeClaude && process.env.USER ? { USER: process.env.USER } : {}),
+    ...(nativeClaude && process.env.LOGNAME ? { LOGNAME: process.env.LOGNAME } : {}),
     GIT_CONFIG_NOSYSTEM: "1",
     LANG: "C.UTF-8",
     LC_ALL: "C.UTF-8",
@@ -1358,6 +1389,7 @@ export async function runFreshAgentHandshake({
   configureClient,
   diagnostics,
   modelEnvironment = {},
+  loginProfiles = {},
   monitor,
   parent,
   prompts,
@@ -1485,13 +1517,20 @@ export async function runFreshAgentHandshake({
       });
       adapters.push(adapter);
       const client = cleanClient(clients[role]);
-      const env = childEnvironment(adapterRoom, modelEnvironment[role], { adapterBin: recorder.bin });
-      const configure = buildClientCommands({ client, manifestDigest: pin.manifestDigest, prompt: "configured later", workspace: room.workspace }).configure;
-      stage = "client-configure";
+      const loginProfile = loginProfiles[role];
+      const nativeLogin = loginProfile !== undefined;
+      stage = nativeLogin ? `client-auth:${client}` : "client-configure";
+      // Codex reads global AGENTS instructions even with --ignore-user-config
+      // and project_doc_max_bytes=0. They may contain private operator context.
+      if (nativeLogin && client === "codex" && ["AGENTS.md", "AGENTS.override.md"].some(
+        (name) => existsSync(join(absolute(loginProfile), name)),
+      )) throw stagedFailure("profile-instructions");
+      const env = childEnvironment(adapterRoom, modelEnvironment[role], { adapterBin: recorder.bin, client, loginProfile });
+      const configure = buildClientCommands({ client, manifestDigest: pin.manifestDigest, prompt: "configured later", workspace: room.workspace, nativeLogin }).configure;
       for (const command of configure) {
         await configureClient(Object.freeze({ client, command, env, role, room: adapterRoom }));
       }
-      prepared[role] = { adapter, adapterCompletion, client, env };
+      prepared[role] = { adapter, adapterCompletion, client, env, nativeLogin };
     }
     // Static allowlist contract guard before any Claude launch. This asserts
     // only the modeled grant semantics; the authoritative permission check is
@@ -1508,6 +1547,7 @@ export async function runFreshAgentHandshake({
     });
     const initiatorCommands = buildClientCommands({
       client: prepared.initiator.client,
+      nativeLogin: prepared.initiator.nativeLogin,
       manifestDigest: pin.manifestDigest,
       prompt: prompts.initiator,
       workspace: run.roles.initiator.workspace,
@@ -1531,6 +1571,7 @@ export async function runFreshAgentHandshake({
     stage = "agent-run";
     const responderCommands = buildClientCommands({
       client: prepared.responder.client,
+      nativeLogin: prepared.responder.nativeLogin,
       manifestDigest: pin.manifestDigest,
       prompt: responderPrompt(prompts.responder, actualInvitation),
       workspace: run.roles.responder.workspace,
