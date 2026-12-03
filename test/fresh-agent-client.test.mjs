@@ -22,6 +22,7 @@ import {
   buildClientCommands,
   createFreshAgentRun,
   evaluateClaudeBashPermission,
+  freshAgentFailureStage,
   recordClaudeMcpToolCalls,
   recordTrustedHelperSteps,
   resolveTerminalProof,
@@ -34,6 +35,7 @@ import {
   validateHelperCommand,
   validateReleaseAgreement,
 } from "../src/testing/fresh-agent-client.mjs";
+import { verifiedHelperBootstrap } from "../src/harness/verified-release-action-recorder.mjs";
 
 function streamEvent(value) {
   return `${JSON.stringify(value)}\n`;
@@ -61,13 +63,14 @@ const SESSION = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
 const INVITATION = `eyJ${"a".repeat(128)}.${"b".repeat(96)}`;
 const HELPER_BYTES = Buffer.from("module.exports = {};\n");
 
-function releaseFixture({ manifest: manifestOverrides = {}, asset: assetOverrides = {}, bytes, mutate } = {}) {
+function releaseFixture({ manifest: manifestOverrides = {}, asset: assetOverrides = {}, bytes, mutate, version = AGENT_HANDSHAKE_HELPER_VERSION } = {}) {
+  const prefix = `https://github.com/thetangstr/clockchain-handshake-v2/releases/download/v${version}/`;
   const asset = {
     platform: "node",
     arch: "any",
     upstreamSupport: "node24_portable",
     filename: "clockchain-agent-handshake.cjs",
-    url: `${AGENT_HANDSHAKE_RELEASE_ASSET_PREFIX}clockchain-agent-handshake.cjs`,
+    url: `${prefix}clockchain-agent-handshake.cjs`,
     byteLength: String(HELPER_BYTES.length),
     sha256: createHash("sha256").update(HELPER_BYTES).digest("hex"),
     nativeSignature: { type: "none", verified: null, signer: null, timestamp: null, notarized: null },
@@ -76,7 +79,7 @@ function releaseFixture({ manifest: manifestOverrides = {}, asset: assetOverride
   };
   const manifest = {
     schema: "clockchain.agent-handshake-release-manifest/v1",
-    version: AGENT_HANDSHAKE_HELPER_VERSION,
+    version,
     sourceCommit: "a".repeat(40),
     nodeRuntime: "24.9.0",
     assets: [asset],
@@ -86,13 +89,13 @@ function releaseFixture({ manifest: manifestOverrides = {}, asset: assetOverride
   const manifestBytes = typeof bytes === "function" ? bytes(manifest) : bytes ?? canonicalBytes(manifest);
   const manifestDigest = createHash("sha256").update(manifestBytes).digest("hex");
   const releasePin = {
-    version: AGENT_HANDSHAKE_HELPER_VERSION,
+    version,
     sourceCommit: manifest.sourceCommit,
     manifestDigest,
-    allowedAssetPrefix: AGENT_HANDSHAKE_RELEASE_ASSET_PREFIX,
+    allowedAssetPrefix: prefix,
     hostRoots: [{ kid: "root-2026-08", fingerprint: ROOT }],
   };
-  return { helperBytes: HELPER_BYTES, manifest, manifestBytes, manifestDigest, releasePin };
+  return { helperBytes: HELPER_BYTES, manifest, manifestBytes, manifestDigest, prefix, releasePin };
 }
 
 function fakeFetchReleaseAsset(fixture, { manifestBytes, helperBytes, error } = {}) {
@@ -100,8 +103,8 @@ function fakeFetchReleaseAsset(fixture, { manifestBytes, helperBytes, error } = 
   const fetchReleaseAsset = async (url) => {
     calls.push(url);
     if (error !== undefined) throw error;
-    if (url === `${AGENT_HANDSHAKE_RELEASE_ASSET_PREFIX}manifest.json`) return manifestBytes ?? fixture.manifestBytes;
-    if (url === `${AGENT_HANDSHAKE_RELEASE_ASSET_PREFIX}clockchain-agent-handshake.cjs`) return helperBytes ?? HELPER_BYTES;
+    if (url === `${fixture.prefix}manifest.json`) return manifestBytes ?? fixture.manifestBytes;
+    if (url === `${fixture.prefix}clockchain-agent-handshake.cjs`) return helperBytes ?? HELPER_BYTES;
     throw new Error(`unexpected url ${url}`);
   };
   return { calls, fetchReleaseAsset };
@@ -412,8 +415,8 @@ test("preloads the digest-verified manifest and helper into both workspaces befo
   ]);
 });
 
-function adapterHelperStep({ manifestDigest, role = "initiator", sessionId = SESSION }) {
-  const command = `node --input-type=commonjs --eval '${VERIFIED_HELPER_BOOTSTRAP}' ${manifestDigest} ./manifest.json ./clockchain-agent-handshake.cjs init --state-dir "$TMPDIR/.clockchain/handshakes/${sessionId}/${role}"`;
+function adapterHelperStep({ bootstrap = VERIFIED_HELPER_BOOTSTRAP, manifestDigest, role = "initiator", sessionId = SESSION }) {
+  const command = `node --input-type=commonjs --eval '${bootstrap}' ${manifestDigest} ./manifest.json ./clockchain-agent-handshake.cjs init --state-dir "$TMPDIR/.clockchain/handshakes/${sessionId}/${role}"`;
   const commandSha256 = createHash("sha256").update(command).digest("hex");
   return {
     approvalTool: "mcp__clockchain-local-adapter__authorize_local_action",
@@ -570,6 +573,134 @@ test("aborts the run when a model-visible helper step fails adapter validation",
     timeoutMs: 2_000,
   }), /failed safely/);
   assert.deepEqual(await readdir(parent), []);
+});
+
+function failingRunOptions(parent, fixture, overrides = {}) {
+  return {
+    clients: { initiator: "codex", responder: "claude" },
+    configureClient: async () => {},
+    modelEnvironment: { initiator: { A_KEY: "one-secret" }, responder: { B_KEY: "two-secret" } },
+    monitor: async () => { throw new Error("unreachable"); },
+    parent,
+    prompts: { initiator: "init", responder: "respond" },
+    release: releaseAgreement(fixture.manifestDigest),
+    contractClientFactory: stubContractClientFactory(),
+    releasePin: fixture.releasePin,
+    spawnProcess: () => { throw new Error("must not launch"); },
+    fetchReleaseAsset: fakeFetchReleaseAsset(fixture).fetchReleaseAsset,
+    timeoutMs: 2_000,
+    ...overrides,
+  };
+}
+
+async function failureStageOf(promise) {
+  return promise.then(() => null, (error) => {
+    assert.match(error.message, /^Fresh agent compatibility check failed safely\.$/);
+    return freshAgentFailureStage(error);
+  });
+}
+
+function fakeChild(pid) {
+  const child = new EventEmitter();
+  child.pid = pid;
+  child.stdout = new EventEmitter();
+  child.stderr = new EventEmitter();
+  child.stdin = { end() {} };
+  child.kill = () => {};
+  return child;
+}
+
+function joinEvent(helperSteps) {
+  return Buffer.from(streamEvent({
+    type: "item.completed",
+    item: {
+      type: "mcp_tool_call",
+      name: "agent_handshake_join",
+      status: "completed",
+      result: { structuredContent: { localAction: { helperSteps } } },
+    },
+  }));
+}
+
+// The coordinator in production serves the release in release/agent-handshake/pin.json,
+// which can lag the source tree's helper version; v2.3.0 assets do not exist yet.
+test("fetches the release assets named by the checked-in pin, not the source tree's version", async (t) => {
+  const pin = JSON.parse(readFileSync(new URL("../release/agent-handshake/pin.json", import.meta.url), "utf8"));
+  const parent = await mkdtemp(join(tmpdir(), "fresh-agent-checked-in-pin-"));
+  t.after(() => rm(parent, { recursive: true, force: true }));
+  const fetched = [];
+  const options = failingRunOptions(parent, releaseFixture(), {
+    release: releaseAgreement(pin.manifestDigest),
+    fetchReleaseAsset: async (url) => { fetched.push(url); return Buffer.from("not the release"); },
+  });
+  delete options.releasePin;
+  assert.equal(await failureStageOf(runFreshAgentHandshake(options)), "release-assets");
+  assert.deepEqual(fetched, [
+    `${pin.allowedAssetPrefix}manifest.json`,
+    `${pin.allowedAssetPrefix}clockchain-agent-handshake.cjs`,
+  ]);
+});
+
+test("runs against a pinned release older than the source tree's helper version", async (t) => {
+  const version = "2.1.8";
+  assert.notEqual(version, AGENT_HANDSHAKE_HELPER_VERSION);
+  const fixture = releaseFixture({ version });
+  const parent = await mkdtemp(join(tmpdir(), "fresh-agent-older-pin-"));
+  t.after(() => rm(parent, { recursive: true, force: true }));
+  const { calls, fetchReleaseAsset } = fakeFetchReleaseAsset(fixture);
+  const step = adapterHelperStep({ bootstrap: verifiedHelperBootstrap(version), manifestDigest: fixture.manifestDigest });
+  let pending = null;
+  const spawnProcess = (file, args, options) => {
+    const child = fakeChild(4200);
+    queueMicrotask(() => {
+      child.stdout.emit("data", joinEvent([step]));
+      pending = readdirSync(join(options.cwd, ".clockchain-adapter", "pending"));
+      child.emit("close", 1, null);
+    });
+    return child;
+  };
+  const stage = await failureStageOf(runFreshAgentHandshake(failingRunOptions(parent, fixture, { fetchReleaseAsset, spawnProcess })));
+  assert.deepEqual(calls, [`${fixture.prefix}manifest.json`, `${fixture.prefix}clockchain-agent-handshake.cjs`]);
+  assert.deepEqual(pending, [`${step.commandSha256}.json`], "the release's own helper step is retained");
+  assert.equal(stage, "initiator-invitation:initiator-exit");
+});
+
+// A failed run used to say only "failed safely". It now carries a stage code from a
+// fixed list, never text from the remote side.
+test("a failed run reports a fixed stage code", async (t) => {
+  const fixture = releaseFixture();
+  const parent = await mkdtemp(join(tmpdir(), "fresh-agent-stage-"));
+  t.after(() => rm(parent, { recursive: true, force: true }));
+  assert.equal(await failureStageOf(runFreshAgentHandshake(failingRunOptions(parent, fixture, {
+    contractClientFactory: stubContractClientFactory(ENDPOINT_TOOLS.slice(1)),
+  }))), "contract-preflight");
+  assert.equal(await failureStageOf(runFreshAgentHandshake(failingRunOptions(parent, fixture, {
+    fetchReleaseAsset: async () => { throw new Error("remote text that must not be shown"); },
+  }))), "release-assets");
+  assert.equal(await failureStageOf(runFreshAgentHandshake(failingRunOptions(parent, fixture, {
+    configureClient: async () => { throw new Error("remote text that must not be shown"); },
+  }))), "client-configure");
+  const malformed = { ...adapterHelperStep({ manifestDigest: fixture.manifestDigest }), approvalTool: "mcp__clockchain-local-adapter__wrong_tool" };
+  const refusing = () => {
+    const child = fakeChild(4300);
+    queueMicrotask(() => child.stdout.emit("data", joinEvent([malformed])));
+    return child;
+  };
+  assert.equal(await failureStageOf(runFreshAgentHandshake(failingRunOptions(parent, fixture, { spawnProcess: refusing }))),
+    "initiator-invitation:initiator-stream:record-step-shape");
+  assert.equal(await failureStageOf(runFreshAgentHandshake(failingRunOptions(parent, fixture, {
+    spawnProcess: () => fakeChild(4400),
+    timeoutMs: 200,
+  }))), "initiator-invitation:timeout");
+  assert.deepEqual(await readdir(parent), []);
+});
+
+test("the canary script prints only the safe line and a fixed stage code on failure", () => {
+  const script = new URL("../scripts/run-fresh-agent-handshake.mjs", import.meta.url).pathname;
+  const result = spawnSync(process.execPath, [script], { encoding: "utf8", env: { PATH: process.env.PATH } });
+  assert.equal(result.status, 1);
+  assert.equal(result.stdout, "");
+  assert.equal(result.stderr, "Fresh agent compatibility check failed safely.\nstage: script-setup\n");
 });
 
 test("refuses to launch either client when pinned asset preload fails", async (t) => {

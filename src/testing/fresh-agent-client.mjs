@@ -21,8 +21,12 @@ import {
   ADAPTER_MCP_TOOL,
   createVerifiedReleaseActionRecorder,
   VERIFIED_HELPER_BOOTSTRAP,
+  verifiedReleaseActionRecorderFailureStage,
 } from "../harness/verified-release-action-recorder.mjs";
-import { AGENT_HANDSHAKE_RELEASE_ASSET_PREFIX } from "../agent-handshake/v2/constants.mjs";
+import {
+  AGENT_HANDSHAKE_RELEASE_ASSET_PREFIX,
+  agentHandshakeReleaseAssetPrefix,
+} from "../agent-handshake/v2/constants.mjs";
 import { monitorEvidenceMatches } from "./fresh-agent-monitor.mjs";
 
 const ROLES = Object.freeze(["initiator", "responder"]);
@@ -47,6 +51,7 @@ export { VERIFIED_HELPER_BOOTSTRAP };
 
 const SAFE_SEGMENT = /^[A-Za-z0-9._-]+$/;
 const SHA256 = /^[0-9a-f]{64}$/;
+const HELPER_VERSION = /^(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)$/;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 const ADDRESS = /^0x[0-9a-f]{40}$/;
 const DECIMAL = /^(?:0|[1-9][0-9]*)$/;
@@ -65,6 +70,24 @@ const RESPONDER_ACCEPTANCE_KEY_PLACEHOLDER = "<GENERATED ACCEPTANCE IDEMPOTENCY 
 
 function fail() {
   throw new Error("Fresh agent compatibility check failed safely.");
+}
+
+// A failed run keeps the one safe message but carries a stage code, so an operator can
+// tell where it stopped. The code is built only from the fixed names in this file and
+// the recorder's, joined by ":" from the outer stage inward; it never holds text from
+// the models, the endpoint, or the release host.
+const FAILURE_STAGES = new WeakMap();
+
+function stagedFailure(stage, cause) {
+  const causeStage = freshAgentFailureStage(cause);
+  const error = new Error("Fresh agent compatibility check failed safely.");
+  FAILURE_STAGES.set(error, causeStage === null ? stage : `${stage}:${causeStage}`);
+  return error;
+}
+
+export function freshAgentFailureStage(error) {
+  if (error === null || typeof error !== "object") return null;
+  return FAILURE_STAGES.get(error) ?? verifiedReleaseActionRecorderFailureStage(error);
 }
 
 function exactObject(value, keys) {
@@ -120,14 +143,14 @@ export function validateReleaseAgreement(value) {
   return Object.freeze({ manifestDigest: mcp.manifestDigest, hostRoots: Object.freeze(left) });
 }
 
-function validateAssetUrl(value) {
+function validateAssetUrl(value, releasePrefix = RELEASE_PREFIX) {
   const raw = safeArg(value);
-  if (!raw.startsWith(RELEASE_PREFIX)) fail();
+  if (!raw.startsWith(releasePrefix)) fail();
   let url;
   try { url = new URL(raw); } catch { fail(); }
   if (url.protocol !== "https:" || url.username !== "" || url.password !== "" || url.search !== "" || url.hash !== "") fail();
-  if (url.origin !== "https://github.com" || !raw.startsWith(RELEASE_PREFIX)) fail();
-  const asset = raw.slice(RELEASE_PREFIX.length);
+  if (url.origin !== "https://github.com" || !raw.startsWith(releasePrefix)) fail();
+  const asset = raw.slice(releasePrefix.length);
   if (!["manifest.json", "clockchain-agent-handshake.cjs"].includes(asset)) fail();
   return Object.freeze({ asset, url: raw });
 }
@@ -159,13 +182,19 @@ async function loadReleasePin() {
   } catch { fail(); }
 }
 
+// The release comes from the checked-in pin, not the source tree's helper version:
+// production serves the pinned release, and a version bumped ahead of its release has
+// no assets to fetch.
 async function fetchVerifiedReleaseAssets(agreement, releasePin, fetchAsset) {
+  const version = releasePin?.version;
+  if (typeof version !== "string" || !HELPER_VERSION.test(version)) fail();
+  const releasePrefix = agentHandshakeReleaseAssetPrefix(version);
   const [manifestBytes, helperBytes] = (await Promise.all([
-    fetchAsset(validateAssetUrl(`${RELEASE_PREFIX}manifest.json`).url),
-    fetchAsset(validateAssetUrl(`${RELEASE_PREFIX}clockchain-agent-handshake.cjs`).url),
+    fetchAsset(validateAssetUrl(`${releasePrefix}manifest.json`, releasePrefix).url),
+    fetchAsset(validateAssetUrl(`${releasePrefix}clockchain-agent-handshake.cjs`, releasePrefix).url),
   ])).map((bytes) => Buffer.from(bytes));
   try {
-    validateAgentHandshakeReleasePin(releasePin, { manifestBytes, helperBytes });
+    validateAgentHandshakeReleasePin(releasePin, { manifestBytes, helperBytes, version });
   } catch { fail(); }
   const fingerprints = releasePin.hostRoots.map((root) => root.fingerprint).sort();
   if (releasePin.manifestDigest !== agreement.manifestDigest || JSON.stringify(fingerprints) !== JSON.stringify(agreement.hostRoots)) fail();
@@ -1225,29 +1254,29 @@ function observeChild(child, role, all, canaries, { adapter, adapterCompletion, 
       lineBuffer = lines.pop() ?? "";
       lines.forEach(processLine);
     }
-    function reject() {
+    function reject(stage, cause) {
       if (settled) return;
       settled = true;
       all.forEach((peer) => peer.__freshAgentDiagnose?.());
       all.forEach(killProcessGroup);
-      const error = new Error("Fresh agent compatibility check failed safely.");
+      const error = stagedFailure(`${role}-${stage}`, cause);
       rejectInvitation?.(error);
       rejectPromise(error);
     }
     child.__freshAgentDiagnose = () => emitDiagnostic(null, null);
-    child.stdout?.on("data", (chunk) => { try { processChunk(chunk); } catch { reject(); } });
+    child.stdout?.on("data", (chunk) => { try { processChunk(chunk); } catch (error) { reject("stream", error); } });
     child.stderr?.on("data", (chunk) => {
-      try { stderrBytes += Buffer.byteLength(chunk); stderr = append(stderr, chunk); } catch { reject(); }
+      try { stderrBytes += Buffer.byteLength(chunk); stderr = append(stderr, chunk); } catch (error) { reject("stderr", error); }
     });
-    child.once("error", () => { emitDiagnostic(null, null); reject(); });
-    child.stdin?.once?.("error", reject);
+    child.once("error", () => { emitDiagnostic(null, null); reject("spawn"); });
+    child.stdin?.once?.("error", () => reject("stdin"));
     child.once("close", (code, signal) => {
       child.__freshAgentClosed = true;
       emitDiagnostic(code, signal);
       if (settled) return;
       settled = true;
       if (code !== 0) {
-        const error = new Error("Fresh agent compatibility check failed safely.");
+        const error = stagedFailure(`${role}-exit`);
         rejectInvitation?.(error);
         return rejectPromise(error);
       }
@@ -1261,8 +1290,8 @@ function observeChild(child, role, all, canaries, { adapter, adapterCompletion, 
           modelTerminal: observed.terminal,
           requireInvitation,
         }));
-      } catch {
-        const error = new Error("Fresh agent compatibility check failed safely.");
+      } catch (cause) {
+        const error = stagedFailure(`${role}-terminal`, cause);
         rejectInvitation?.(error);
         rejectPromise(error);
       }
@@ -1366,6 +1395,7 @@ export async function runFreshAgentHandshake({
     return checkpointClientPromise;
   };
   let timer;
+  let stage = "contract-preflight";
   try {
     // Preflight the endpoint contract before any workspace or model exists: the
     // private checkpoint flow is only coherent against the eight-tool surface.
@@ -1387,11 +1417,15 @@ export async function runFreshAgentHandshake({
       new Set(contractTools).size !== contractTools.length ||
       JSON.stringify([...contractTools].sort()) !== JSON.stringify([...CLOCKCHAIN_HANDSHAKE_TOOLS].sort())
     ) fail();
+    stage = "release-pin";
     const checkedInPin = releasePin === undefined ? await loadReleasePin() : releasePin;
+    stage = "run-room";
     run = await createFreshAgentRun({ parent });
+    stage = "release-assets";
     const releaseAssets = await fetchVerifiedReleaseAssets(pin, checkedInPin, fetchReleaseAsset);
     const prepared = {};
     for (const role of ROLES) {
+      stage = "adapter-setup";
       const room = run.roles[role];
       await writeFile(join(room.workspace, "manifest.json"), releaseAssets.manifestBytes, { mode: 0o600 });
       await writeFile(join(room.workspace, "clockchain-agent-handshake.cjs"), releaseAssets.helperBytes, { mode: 0o600 });
@@ -1402,6 +1436,7 @@ export async function runFreshAgentHandshake({
       let recorder;
       try {
         recorder = await createVerifiedReleaseActionRecorder({
+          helperVersion: checkedInPin.version,
           manifestDigest: pin.manifestDigest,
           releaseAssets,
           room: adapterRoom,
@@ -1452,6 +1487,7 @@ export async function runFreshAgentHandshake({
       const client = cleanClient(clients[role]);
       const env = childEnvironment(adapterRoom, modelEnvironment[role], { adapterBin: recorder.bin });
       const configure = buildClientCommands({ client, manifestDigest: pin.manifestDigest, prompt: "configured later", workspace: room.workspace }).configure;
+      stage = "client-configure";
       for (const command of configure) {
         await configureClient(Object.freeze({ client, command, env, role, room: adapterRoom }));
       }
@@ -1460,12 +1496,14 @@ export async function runFreshAgentHandshake({
     // Static allowlist contract guard before any Claude launch. This asserts
     // only the modeled grant semantics; the authoritative permission check is
     // runClaudePermissionPreflight against the real Claude binary.
+    stage = "client-permissions";
     if (ROLES.some((role) => prepared[role].client === "claude")) assertClaudeAdapterPermissionContract();
+    stage = "initiator-invitation";
     const timedOut = new Promise((_, rejectPromise) => {
       timer = setTimeout(() => {
         children.forEach((peer) => peer.__freshAgentDiagnose?.());
         children.forEach(killProcessGroup);
-        rejectPromise(new Error("Fresh agent compatibility check failed safely."));
+        rejectPromise(stagedFailure("timeout"));
       }, timeoutMs);
     });
     const initiatorCommands = buildClientCommands({
@@ -1490,6 +1528,7 @@ export async function runFreshAgentHandshake({
       initiatorObserved.result.then(() => fail()),
       timedOut,
     ]);
+    stage = "agent-run";
     const responderCommands = buildClientCommands({
       client: prepared.responder.client,
       manifestDigest: pin.manifestDigest,
@@ -1513,10 +1552,13 @@ export async function runFreshAgentHandshake({
     clearTimeout(timer);
     timer = undefined;
     const [initiator, responder] = results;
+    stage = "result-mismatch";
     if (initiator.sessionId !== responder.sessionId || initiator.certificateDigest !== responder.certificateDigest) fail();
     if (initiator.address === responder.address || initiator.erc8004.agentId === responder.erc8004.agentId || initiator.policyDigest === responder.policyDigest) fail();
+    stage = "monitor";
     const monitorResult = await monitor({ sessionId: initiator.sessionId });
     if (!monitorEvidenceMatches(monitorResult, { sessionId: initiator.sessionId, certificateDigest: initiator.certificateDigest })) fail();
+    stage = "evidence";
     const chronology = monitorResult.chronology;
     const evidence = Object.freeze({
       schema: EVIDENCE_SCHEMA,
@@ -1531,8 +1573,8 @@ export async function runFreshAgentHandshake({
     await rm(run.root, { recursive: true, force: true });
     run = undefined;
     return evidence;
-  } catch {
-    fail();
+  } catch (error) {
+    throw stagedFailure(stage, error);
   } finally {
     if (timer !== undefined) clearTimeout(timer);
     // Emit every still-open child's diagnostic before killing: a killed child

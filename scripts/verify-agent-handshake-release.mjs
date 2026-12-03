@@ -10,6 +10,7 @@ import {
   AGENT_HANDSHAKE_HELPER_NODE_MAJOR,
   AGENT_HANDSHAKE_HELPER_VERSION,
   AGENT_HANDSHAKE_RELEASE_ASSET_PREFIX,
+  agentHandshakeReleaseAssetPrefix,
 } from "../src/agent-handshake/v2/constants.mjs";
 
 const MANIFEST_KEYS = Object.freeze([
@@ -98,18 +99,21 @@ export function agentHandshakeReleaseManifestDigest(value) {
   return createHash("sha256").update(canonicalBytes(item)).digest("hex");
 }
 
+// version defaults to the source tree's helper version; the fresh-agent harness passes
+// the version in release/agent-handshake/pin.json, which can be older.
 export function validateAgentHandshakeReleaseManifest(value, {
   allowedAssetPrefix,
   bytesByUrl,
   expectedSourceCommit,
+  version = AGENT_HANDSHAKE_HELPER_VERSION,
 } = {}) {
   const item = exact(value, MANIFEST_KEYS);
   if (
     item.schema !== "clockchain.agent-handshake-release-manifest/v1" ||
-    item.version !== AGENT_HANDSHAKE_HELPER_VERSION || !COMMIT.test(item.sourceCommit) ||
+    item.version !== version || !COMMIT.test(item.sourceCommit) ||
     item.sourceCommit !== expectedSourceCommit || !NODE_RUNTIME.test(item.nodeRuntime) ||
     typeof allowedAssetPrefix !== "string" ||
-    allowedAssetPrefix !== RELEASE_PREFIX ||
+    allowedAssetPrefix !== agentHandshakeReleaseAssetPrefix(version) ||
     !Array.isArray(item.assets) || item.assets.length !== 1
   ) invalid();
   const assets = item.assets.map((entry) => asset(entry, { allowedAssetPrefix, bytesByUrl }));
@@ -120,11 +124,13 @@ export function validateAgentHandshakeReleaseManifest(value, {
   return Object.freeze({ ...item, assets: Object.freeze(assets) });
 }
 
-export function validateAgentHandshakeReleasePin(value, { manifestBytes, helperBytes } = {}) {
+export function validateAgentHandshakeReleasePin(value, {
+  manifestBytes, helperBytes, version = AGENT_HANDSHAKE_HELPER_VERSION,
+} = {}) {
   const item = exact(value, PIN_KEYS);
   if (
-    item.version !== AGENT_HANDSHAKE_HELPER_VERSION || !COMMIT.test(item.sourceCommit) ||
-    !SHA.test(item.manifestDigest) || item.allowedAssetPrefix !== RELEASE_PREFIX ||
+    item.version !== version || !COMMIT.test(item.sourceCommit) ||
+    !SHA.test(item.manifestDigest) || item.allowedAssetPrefix !== agentHandshakeReleaseAssetPrefix(version) ||
     !Array.isArray(item.hostRoots) || item.hostRoots.length < 1 || item.hostRoots.length > 2 ||
     !Buffer.isBuffer(manifestBytes) || !Buffer.isBuffer(helperBytes) ||
     createHash("sha256").update(manifestBytes).digest("hex") !== item.manifestDigest
@@ -149,6 +155,7 @@ export function validateAgentHandshakeReleasePin(value, { manifestBytes, helperB
     allowedAssetPrefix: item.allowedAssetPrefix,
     bytesByUrl: new Map([[`${item.allowedAssetPrefix}clockchain-agent-handshake.cjs`, helperBytes]]),
     expectedSourceCommit: item.sourceCommit,
+    version,
   });
   return Object.freeze({ ...item, hostRoots: Object.freeze(roots) });
 }

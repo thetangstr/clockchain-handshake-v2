@@ -78,6 +78,31 @@ test("pins the sha256 of the exact published canonical manifest bytes", () => {
   }), value);
 });
 
+// The checked-in pin (release/agent-handshake/pin.json) names the release production
+// serves, which can be older than the source tree's version. A caller that names that
+// version can validate it; by default only the source tree's version is accepted.
+test("validates a pin for another helper version only when that version is named", () => {
+  const version = "2.1.8";
+  assert.notEqual(version, AGENT_HANDSHAKE_HELPER_VERSION);
+  const olderPrefix = `https://github.com/thetangstr/clockchain-handshake-v2/releases/download/v${version}/`;
+  const value = { ...manifest(), version, assets: [{ ...asset(), url: `${olderPrefix}clockchain-agent-handshake.cjs` }] };
+  const manifestBytes = canonicalBytes(value);
+  const pin = {
+    version,
+    sourceCommit,
+    manifestDigest: createHash("sha256").update(manifestBytes).digest("hex"),
+    allowedAssetPrefix: olderPrefix,
+    hostRoots: [{ kid: "root-2026-08", fingerprint: "c".repeat(64) }],
+  };
+  assert.throws(() => validateAgentHandshakeReleasePin(pin, { manifestBytes, helperBytes: bytes }));
+  assert.deepEqual(validateAgentHandshakeReleasePin(pin, { manifestBytes, helperBytes: bytes, version }), pin);
+  assert.throws(() => validateAgentHandshakeReleasePin(pin, { manifestBytes, helperBytes: bytes, version: "2.1.7" }));
+  assert.throws(() => validateAgentHandshakeReleasePin(
+    { ...pin, allowedAssetPrefix: AGENT_HANDSHAKE_RELEASE_ASSET_PREFIX },
+    { manifestBytes, helperBytes: bytes, version },
+  ));
+});
+
 test("binds the post-release pin to exact manifest bytes, helper bytes, and host roots", () => {
   const value = manifest();
   const manifestBytes = canonicalBytes(value);
