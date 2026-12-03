@@ -86,7 +86,13 @@ export async function makeContext(t, options = {}) {
   const fixture = await makeAssetDir(t, options.fixture ?? {});
   const tmpRoot = options.tmpdir ?? await mkdtemp(join(tmpdir(), "local-adapter-tmp-"));
   t.after(() => rm(tmpRoot, { recursive: true, force: true }));
+  const approvedTermsFile = join(tmpRoot, "terms.json");
+  await writeFile(approvedTermsFile, JSON.stringify({ role: "initiator", terms: {
+    reference: "NS-1847", statement: "Approve this test.", validForSeconds: "90",
+    identityPolicy: { erc8004: "not_required", chainId: null, registryAddress: null },
+  } }), { mode: 0o600 });
   const make = (overrides = {}) => createLocalAdapterServer({
+    approvedTermsFile,
     assetDir: fixture.assetDir,
     endpoint: ENDPOINT,
     fetchImpl: async () => fakeResponse({ jsonrpc: "2.0", id: 1, result: {} }),
