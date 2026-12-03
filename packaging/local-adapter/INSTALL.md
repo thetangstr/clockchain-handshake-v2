@@ -6,17 +6,29 @@ executes each staged, digest-bound local action through the pinned local
 helper. Install it once and every local action becomes a single zero-input tool
 call (`authorize_local_action`) instead of a download-and-execute fallback.
 
-> **Prerequisite: Node.js 24 or newer** must be installed and on `PATH` (every
-> snippet below launches the adapter via `npx`/`node`). Check with
-> `node --version` — the pinned helper refuses to run under older majors.
+Use Node.js 24.x. In an operator-controlled install directory, select the exact package once:
 
-> **Coordinator endpoint:** while the ACM4 demo pin is live, the hosted edge
-> serves the current build's handshake surface at
-> `https://mcp.clockchain.network/next/handshake/mcp` (`/handshake/mcp` itself
-> is pinned to a frozen 2.1.6 demo instance). Published adapters **≥ 2.1.9**
-> default to the `/next` URL — no configuration needed. On 2.1.8 or earlier,
-> set `CLOCKCHAIN_LOCAL_ADAPTER_ENDPOINT` to the `/next` URL; the variable
-> remains available as an override for custom endpoints on every release.
+```sh
+npm install --package-lock-only --save-exact --ignore-scripts @d4d.group/local-adapter@2.1.11
+```
+
+Review the lockfile's package version and SHA-512 integrity against the approved release and retain that lockfile. Install with `npm ci --ignore-scripts` and configure your client to run `/absolute/install/node_modules/.bin/clockchain-local-adapter`. Use this adapter for every Handshake call.
+
+Before launching the agent, set `CLOCKCHAIN_APPROVED_TERMS_FILE` in the adapter's trusted environment to an absolute path containing the operator-approved role and exact terms. Keep the file and its parent directory outside the agent's writable workspace. The adapter snapshots it at startup. A different authorization requires an operator-prepared file and a new adapter process.
+
+```json
+{
+  "role": "initiator",
+  "terms": {
+    "reference": "NS-1847",
+    "statement": "Approve this test handshake.",
+    "validForSeconds": "90",
+    "identityPolicy": {"erc8004":"required_fresh","chainId":"eip155:11155111","registryAddress":"0x8004a818bfb912233c491871b3d84c89a494bd9e"}
+  }
+}
+```
+
+Set the responder's role to `responder` and independently approve its exact terms. For private invitation delivery, supply an absolute `CLOCKCHAIN_RESPONDER_INVITATION_FILE` in that role's environment, readable only to the operator and adapter (POSIX mode 0600). Use the literal `operator-supplied` for the invitation argument. Before claiming, the adapter previews the terms through `agent_handshake_status` and compares them to the local approval. Treat the invitation and role credentials as secrets.
 
 ## Why this is safe
 
@@ -36,7 +48,7 @@ Registers the server in your Claude Code MCP configuration so every session
 can reach the handshake tools plus `authorize_local_action`.
 
 ```bash
-claude mcp add clockchain-local-adapter -- npx -y @d4d.group/local-adapter
+claude mcp add -e CLOCKCHAIN_APPROVED_TERMS_FILE=/absolute/operator/terms.json clockchain-local-adapter -- /absolute/install/node_modules/.bin/clockchain-local-adapter
 ```
 
 Verify: `claude mcp list` shows `clockchain-local-adapter`. Inside a session,
@@ -55,8 +67,8 @@ Merge this block into the `mcpServers` object in
 {
   "mcpServers": {
     "clockchain-local-adapter": {
-      "command": "npx",
-      "args": ["-y", "@d4d.group/local-adapter"]
+      "command": "/absolute/install/node_modules/.bin/clockchain-local-adapter",
+      "env": {"CLOCKCHAIN_APPROVED_TERMS_FILE": "/absolute/operator/terms.json"}
     }
   }
 }
@@ -80,8 +92,8 @@ Add the server to `~/.cursor/mcp.json` (global) or a project's
 {
   "mcpServers": {
     "clockchain-local-adapter": {
-      "command": "npx",
-      "args": ["-y", "@d4d.group/local-adapter"]
+      "command": "/absolute/install/node_modules/.bin/clockchain-local-adapter",
+      "env": {"CLOCKCHAIN_APPROVED_TERMS_FILE": "/absolute/operator/terms.json"}
     }
   }
 }
@@ -98,8 +110,8 @@ registry):
 
 ```toml
 [mcp_servers.clockchain-local-adapter]
-command = "npx"
-args = ["-y", "@d4d.group/local-adapter"]
+command = "/absolute/install/node_modules/.bin/clockchain-local-adapter"
+env = { CLOCKCHAIN_APPROVED_TERMS_FILE = "/absolute/operator/terms.json" }
 ```
 
 Verify: `codex mcp list` shows `clockchain-local-adapter`; a `tools/list`
@@ -111,8 +123,8 @@ Any host that speaks stdio MCP can launch the adapter with:
 
 ```json
 {
-  "command": "npx",
-  "args": ["-y", "@d4d.group/local-adapter"]
+  "command": "/absolute/install/node_modules/.bin/clockchain-local-adapter",
+  "env": {"CLOCKCHAIN_APPROVED_TERMS_FILE": "/absolute/operator/terms.json"}
 }
 ```
 

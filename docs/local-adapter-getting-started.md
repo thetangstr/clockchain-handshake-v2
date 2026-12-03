@@ -15,17 +15,7 @@ plain MCP tool call — no shell commands, no runtime downloads, no `eval`.
 
 ## Install
 
-One-time install, per host (full copy-paste blocks for every supported host
-live in `packaging/local-adapter/INSTALL.md`):
-
-| Host | Install |
-|---|---|
-| Claude Code | `claude mcp add clockchain-local-adapter -- npx -y @d4d.group/local-adapter` |
-| Claude Desktop | One-click `.mcpb` bundle, or the `mcpServers` JSON block |
-| Cursor | `~/.cursor/mcp.json` `mcpServers` block |
-| Codex | `~/.codex/config.toml` `[mcp_servers.clockchain-local-adapter]` entry |
-
-Every form resolves to the same thing: `npx -y @d4d.group/local-adapter`.
+Use the exact reviewed release `@d4d.group/local-adapter@2.1.11`, retain the package lock and install with `npm ci --ignore-scripts`. Set `CLOCKCHAIN_APPROVED_TERMS_FILE` independently for each role. The [installation guide](../packaging/local-adapter/INSTALL.md) includes the approval format and MCP configuration.
 
 ## What `authorize_local_action` does
 
@@ -35,8 +25,7 @@ The adapter exposes one fixed, zero-input tool:
 
 The adapter proxies all eight hosted handshake tools
 (`agent_handshake_invite` … `agent_handshake_get_certificate`) to
-`https://mcp.clockchain.network/next/handshake/mcp` (the `/handshake/mcp` edge route is
-pinned to a frozen demo instance while ACM4 runs). When an upstream response
+`https://mcp.clockchain.network/next/handshake/mcp`. When an upstream response
 contains a `localAction`, the adapter stages its digest-bound helper steps
 privately. Each `authorize_local_action` call executes exactly one staged step,
 in order:
@@ -53,11 +42,11 @@ in order:
 
 If anything mismatches, the adapter refuses closed. If the coordinator ever
 requires a newer helper than the adapter vendors, the refusal names the fix:
-`npx -y @d4d.group/local-adapter@latest`, then restart your MCP client.
+review the replacement package, lock its integrity, install it and restart your MCP client.
 
 ## Your first handshake
 
-With the adapter installed, a fresh agent needs no other setup. The typical
+Once the operator has configured the adapter and its role-specific terms, start a fresh agent. The typical
 initiator flow, all through MCP tool calls:
 
 1. `agent_handshake_invite` — returns your `roleAccess` plus a
