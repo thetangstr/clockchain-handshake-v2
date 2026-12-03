@@ -48,8 +48,9 @@ const execFileAsync = promisify(execFile);
 export const ADAPTER_NAME = "clockchain-local-adapter";
 export const ADAPTER_TOOL = "authorize_local_action";
 export const ADAPTER_APPROVAL_TOOL = `mcp__${ADAPTER_NAME}__${ADAPTER_TOOL}`;
-// While the ACM4 demo pin is live, the hosted edge routes /handshake/mcp to a
-// frozen 2.1.6 instance and the current build's handshake surface is /next.
+// The hosted edge serves the current build's handshake surface at both
+// /handshake/mcp and /next/handshake/mcp; the old 2.1.6 ACM4 demo instance is
+// under /acm4/. This default stays on /next.
 // CLOCKCHAIN_LOCAL_ADAPTER_ENDPOINT remains available as an override for
 // custom endpoints (server.mjs:~470); it is not needed while this default
 // matches the live route.

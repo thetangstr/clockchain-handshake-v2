@@ -63,8 +63,8 @@ The adapter exposes one fixed, zero-input tool:
 
 The adapter proxies all eight hosted handshake tools
 (`agent_handshake_invite` … `agent_handshake_get_certificate`) to
-`https://mcp.clockchain.network/next/handshake/mcp` (the `/handshake/mcp` edge route is
-pinned to a frozen demo instance while ACM4 runs). When an upstream response
+`https://mcp.clockchain.network/next/handshake/mcp` (`/handshake/mcp` serves the same
+current build; the old 2.1.6 ACM4 demo instance is under `/acm4/`). When an upstream response
 contains a `localAction`, the adapter stages its digest-bound helper steps
 privately. Each `authorize_local_action` call executes exactly one staged step,
 in order:
