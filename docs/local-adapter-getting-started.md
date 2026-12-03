@@ -15,45 +15,7 @@ plain MCP tool call — no shell commands, no runtime downloads, no `eval`.
 
 ## Install
 
-One-time install, per host (full copy-paste blocks for every supported host
-live in `packaging/local-adapter/INSTALL.md`):
-
-| Host | Install |
-|---|---|
-| Claude Code | `claude mcp add clockchain-local-adapter -- npx -y @d4d.group/local-adapter` |
-| Claude Desktop | One-click `.mcpb` bundle, or the `mcpServers` JSON block |
-| Cursor | `~/.cursor/mcp.json` `mcpServers` block |
-| Codex | `~/.codex/config.toml` entries, below |
-
-Every form resolves to the same thing: `npx -y @d4d.group/local-adapter`.
-
-### Codex
-
-Write the entries into `~/.codex/config.toml` directly:
-
-```toml
-[mcp_servers.clockchain-local-adapter]
-command = "npx"
-args = ["-y", "@d4d.group/local-adapter"]
-
-[mcp_servers.clockchain-local-adapter.tools.authorize_local_action]
-approval_mode = "approve"
-```
-
-The second table approves `authorize_local_action` once instead of per
-signature: the adapter's single zero-input tool runs only digest-verified,
-policy-checked helper steps. Without it Codex refuses the tool under
-`approval_policy = "never"` and asks before every signature under the default
-policy.
-
-The adapter proxies the hosted handshake tools, so it is the only entry you
-need. Do not register the hosted endpoint with `codex mcp add --url`: it stops
-at an OAuth sign-in, because the domain root serves OAuth metadata for
-Clockchain's authenticated `/mcp`. If you want that entry too, write
-`[mcp_servers.clockchain-handshake]` with
-`url = "https://mcp.clockchain.network/next/handshake/mcp"` into the same file;
-if you already ran `codex mcp add --url`, press Ctrl-C at the OAuth prompt (the
-entry has already been written).
+Use the exact reviewed release `@d4d.group/local-adapter@2.1.12`, retain the package lock and install with `npm ci --ignore-scripts`. Set `CLOCKCHAIN_APPROVED_TERMS_FILE` independently for each role. The [installation guide](../packaging/local-adapter/INSTALL.md) includes the approval format and MCP configuration.
 
 ## What `authorize_local_action` does
 
@@ -63,8 +25,7 @@ The adapter exposes one fixed, zero-input tool:
 
 The adapter proxies all eight hosted handshake tools
 (`agent_handshake_invite` … `agent_handshake_get_certificate`) to
-`https://mcp.clockchain.network/next/handshake/mcp` (the same build also serves
-`/handshake/mcp`). When an upstream response
+`https://mcp.clockchain.network/next/handshake/mcp`. When an upstream response
 contains a `localAction`, the adapter stages its digest-bound helper steps
 privately. Each `authorize_local_action` call executes exactly one staged step,
 in order:
@@ -81,11 +42,11 @@ in order:
 
 If anything mismatches, the adapter refuses closed. If the coordinator ever
 requires a newer helper than the adapter vendors, the refusal names the fix:
-`npx -y @d4d.group/local-adapter@latest`, then restart your MCP client.
+review the replacement package, lock its integrity, install it and restart your MCP client.
 
 ## Your first handshake
 
-With the adapter installed, a fresh agent needs no other setup. The typical
+Once the operator has configured the adapter and its role-specific terms, start a fresh agent. The typical
 initiator flow, all through MCP tool calls:
 
 1. `agent_handshake_invite` — returns your `roleAccess` plus a
@@ -106,12 +67,7 @@ initiator flow, all through MCP tool calls:
    locally verifies the certificate. Done.
 
 The responder flow mirrors it: `agent_handshake_accept_invitation` with the
-invitation string, then the same loop. The adapter always supplies the
-`acceptanceIdempotencyKey` that is sent: 32 random bytes per invitation, reused
-if you retry the same invitation. A key you pass is only a label for which
-adapter key to reuse, so a guessable key never reaches the server. Reuse lasts
-one adapter process: after a restart a retry gets a new key, and the server
-refuses it as before.
+invitation string, then the same loop.
 
 ## Why this is safe
 

@@ -21,17 +21,22 @@
 
 import { execFile } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
-import { mkdirSync, readFileSync } from "node:fs";
+import { closeSync, constants as fsFlags, fstatSync, mkdirSync, openSync, readFileSync, readSync } from "node:fs";
 import { tmpdir as osTmpdir } from "node:os";
 import { isAbsolute, join, relative, resolve } from "node:path";
 import { createInterface } from "node:readline";
 import { promisify, types } from "node:util";
 
 import {
+  AGENT_HANDSHAKE_V2_MCP_ORIGIN,
+  AGENT_HANDSHAKE_V2_POLICY_SCHEMA,
+  AGENT_HANDSHAKE_V2_PROTOCOL,
   AGENT_HANDSHAKE_HELPER_NODE_MAJOR,
   AGENT_HANDSHAKE_HELPER_VERSION,
   AGENT_HANDSHAKE_RELEASE_ASSET_PREFIX,
 } from "../agent-handshake/v2/constants.mjs";
+import { readAgentPolicy } from "../agent-cli/policy.mjs";
+import { agentHandshakeV2StatementDigest, validateAgentHandshakeV2Terms } from "../agent-handshake/v2/terms.mjs";
 import { localPolicyDigest, validateLocalPolicy } from "../agent-handshake/v2/policy.mjs";
 import { canonicalBytes } from "../core/canonical.mjs";
 import { VERIFIED_HELPER_BOOTSTRAP } from "../harness/verified-release-action-recorder.mjs";
@@ -77,7 +82,7 @@ const HELPER_ERROR_CODE = /^[A-Z][A-Z0-9_]{0,63}$/;
 // other refusal this one names the recovery path.
 export const ADAPTER_RELEASE_MISMATCH_REFUSAL =
   "clockchain-local-adapter is behind the coordinator's required helper " +
-  "release — upgrade with: npx -y @d4d.group/local-adapter@latest, then " +
+  "release — install an operator-reviewed adapter version with its locked integrity, then " +
   "restart your MCP client. If the adapter is already current, the step is " +
   "pinned to a different release — a mismatch that must not be bypassed.";
 const GENERIC_REFUSAL = "Clockchain local adapter refused the action.";
@@ -89,6 +94,54 @@ const GENERIC_REFUSAL = "Clockchain local adapter refused the action.";
 // adapter always sends its own key, 32 random bytes, kept per invitation for the
 // adapter's lifetime. A key the caller passes is used only as a label: the same
 // invitation and label get the same adapter key on a retry.
+const INVITE = "agent_handshake_invite";
+const STATUS = "agent_handshake_status";
+const LOCAL_INVITATION = "operator-supplied";
+const CONSENT_REFUSAL = "Clockchain local adapter requires matching operator-approved terms and role. Check CLOCKCHAIN_APPROVED_TERMS_FILE and the exact invitation before retrying.";
+
+function refuseConsent() {
+  throw new Error(CONSENT_REFUSAL);
+}
+
+function readOperatorFile(path, { privateFile = false } = {}) {
+  if (typeof path !== "string" || !isAbsolute(path)) refuseConsent();
+  const fd = openSync(path, fsFlags.O_RDONLY | fsFlags.O_NONBLOCK | (fsFlags.O_NOFOLLOW ?? 0));
+  try {
+    const stat = fstatSync(fd);
+    const forbiddenMode = privateFile ? 0o077 : 0o022;
+    if (!stat.isFile() || stat.size < 1 || stat.size > 8192) refuseConsent();
+    if (typeof process.getuid === "function" &&
+        ((stat.uid !== process.getuid() && stat.uid !== 0) || (stat.mode & forbiddenMode) !== 0)) refuseConsent();
+    const bytes = Buffer.alloc(stat.size + 1);
+    if (readSync(fd, bytes, 0, bytes.length, 0) !== stat.size) refuseConsent();
+    return bytes.subarray(0, stat.size).toString("utf8");
+  } finally {
+    closeSync(fd);
+  }
+}
+
+// Read once from operator-controlled launch configuration. No MCP call can
+// install, replace, or widen an approval in a running signer.
+function loadApproval(path) {
+  if (path === undefined) return null;
+  const { role, terms } = exact(JSON.parse(readOperatorFile(path)), ["role", "terms"]);
+  const approved = validateAgentHandshakeV2Terms(terms);
+  const statementDigest = agentHandshakeV2StatementDigest(approved);
+  const policyDigest = localPolicyDigest({
+    schema: AGENT_HANDSHAKE_V2_POLICY_SCHEMA, protocol: AGENT_HANDSHAKE_V2_PROTOCOL,
+    role, mcpOrigin: AGENT_HANDSHAKE_V2_MCP_ORIGIN, reference: approved.reference,
+    statementDigest, maxValidForSeconds: approved.validForSeconds,
+    identityPolicy: approved.identityPolicy, externalBusinessActionsAllowed: false,
+  });
+  return Object.freeze({ role, statementDigest, policyDigest });
+}
+
+function responseRecord(envelope) {
+  const items = envelope.result?.content;
+  if (envelope.result?.isError || !Array.isArray(items) || items.length !== 1 || items[0]?.type !== "text") refuseConsent();
+  return JSON.parse(items[0].text);
+}
+
 const ACCEPT_INVITATION_TOOL = "agent_handshake_accept_invitation";
 const ACCEPTANCE_KEY = "acceptanceIdempotencyKey";
 const ACCEPTANCE_KEY_DESCRIPTION =
@@ -452,7 +505,7 @@ async function defaultRunHelper({ args, file, maxBufferBytes, timeoutMs }) {
 export function createLocalAdapterServer(options = {}) {
   const input = exact(options, [
     "assetDir", "assets", "endpoint", "fetchImpl", "helperPath", "input",
-    "manifestPath", "now", "output", "pin", "pinPath", "runHelper", "tmpdir",
+    "manifestPath", "now", "output", "pin", "pinPath", "runHelper", "tmpdir", "approvedTermsFile",
   ], []);
   const assets = input.assets !== undefined
     ? (() => {
@@ -486,6 +539,11 @@ export function createLocalAdapterServer(options = {}) {
   if (input.tmpdir !== undefined && typeof input.tmpdir !== "string") invalid();
   const now = input.now ?? Date.now;
   const tmpRoot = resolve(input.tmpdir ?? process.env.TMPDIR ?? osTmpdir());
+  const approval = loadApproval(input.approvedTermsFile ?? process.env.CLOCKCHAIN_APPROVED_TERMS_FILE);
+  const invitationPath = process.env.CLOCKCHAIN_RESPONDER_INVITATION_FILE;
+  const suppliedInvitation = invitationPath === undefined ? null : readOperatorFile(invitationPath, { privateFile: true }).replace(/\r?\n$/, "");
+  if (suppliedInvitation !== null && (approval?.role !== "responder" || !/^[!-~]{80,4096}$/.test(suppliedInvitation))) refuseConsent();
+  const previews = new Map();
   const queue = [];
   let upstreamId = 0;
   let upstreamInit = null;
@@ -503,22 +561,23 @@ export function createLocalAdapterServer(options = {}) {
     return { ...params, arguments: { ...args, [ACCEPTANCE_KEY]: acceptanceKeys.get(slot) } };
   }
 
-  function describeAcceptanceKey(tool) {
-    const schema = isPlain(tool) && tool.name === ACCEPT_INVITATION_TOOL ? tool.inputSchema : undefined;
-    if (!isPlain(schema) || !isPlain(schema.properties) || !isPlain(schema.properties[ACCEPTANCE_KEY])) return tool;
-    return {
-      ...tool,
-      inputSchema: {
-        ...schema,
-        properties: {
-          ...schema.properties,
-          [ACCEPTANCE_KEY]: { ...schema.properties[ACCEPTANCE_KEY], description: ACCEPTANCE_KEY_DESCRIPTION },
-        },
-        ...(Array.isArray(schema.required)
-          ? { required: schema.required.filter((name) => name !== ACCEPTANCE_KEY) }
-          : {}),
-      },
-    };
+  function describeResponderTools(tool) {
+    if (![ACCEPT_INVITATION_TOOL, STATUS].includes(tool?.name)) return tool;
+    const schema = tool.inputSchema;
+    if (!isPlain(schema?.properties)) return tool;
+    const properties = { ...schema.properties };
+    if (suppliedInvitation && properties.invitation) {
+      properties.invitation = {
+        type: "string", enum: [LOCAL_INVITATION],
+        description: "Use the fixed reference to the invitation privately supplied by your operator.",
+      };
+    }
+    let required = schema.required;
+    if (tool.name === ACCEPT_INVITATION_TOOL && properties[ACCEPTANCE_KEY]) {
+      properties[ACCEPTANCE_KEY] = { ...properties[ACCEPTANCE_KEY], description: ACCEPTANCE_KEY_DESCRIPTION };
+      if (Array.isArray(required)) required = required.filter((key) => key !== ACCEPTANCE_KEY);
+    }
+    return { ...tool, inputSchema: { ...schema, properties, ...(required ? { required } : {}) } };
   }
 
   async function upstreamRequest(method, params, { notification = false } = {}) {
@@ -544,6 +603,9 @@ export function createLocalAdapterServer(options = {}) {
       envelope === undefined || envelope.jsonrpc !== "2.0" ||
       (envelope.result === undefined) === (envelope.error === undefined)
     ) invalid();
+    // An operator-file invitation is a private bearer credential. Keep it out
+    // of every model-visible view, including diagnostics and structuredContent.
+    if (suppliedInvitation && JSON.stringify(envelope).includes(suppliedInvitation)) refuseConsent();
     return envelope;
   }
 
@@ -564,6 +626,24 @@ export function createLocalAdapterServer(options = {}) {
     return upstreamInit;
   }
 
+  function requireTerms(terms) {
+    try {
+      if (approval && agentHandshakeV2StatementDigest(terms) === approval.statementDigest) return;
+    } catch { /* invalid remote terms */ }
+    refuseConsent();
+  }
+
+  function requireStepApproval(step) {
+    if (!approval || approval.role !== step.role) refuseConsent();
+    if (suppliedInvitation && previews.get(suppliedInvitation) !== step.sessionId) refuseConsent();
+    if (step.operation === "policy" && localPolicyDigest(payloadBytes(step.payloadBase64url)) !== approval.policyDigest) refuseConsent();
+    if (step.operation === "sign") {
+      const request = payloadBytes(step.payloadBase64url);
+      requireTerms(request.terms);
+      if (request.policyDigest !== approval.policyDigest) refuseConsent();
+    }
+  }
+
   // H-REQ-06: the upstream result is normalized (content must be text items
   // holding JSON objects, or the coordinator's single plain-text error, which
   // is exposed only as its code and a fixed local text;
@@ -577,6 +657,7 @@ export function createLocalAdapterServer(options = {}) {
     const staged = collectHelperStepCandidates(normalized).map((candidate) =>
       validateHelperStep(candidate, { manifestDigest: pin.manifestDigest }));
     const exposed = exposeToolResult(normalized);
+    for (const step of staged) requireStepApproval(step);
     for (const step of staged) {
       // The coordinator re-issues an unchanged localAction on each poll while a
       // step stays pending, and may mirror it in structuredContent — the same
@@ -632,6 +713,10 @@ export function createLocalAdapterServer(options = {}) {
     }
     verifyAssetsNow();
     const stateDir = resolveStateDir(step);
+    if (step.operation === "register") {
+      const stored = await readAgentPolicy({ stateDir });
+      if (stored.policyDigest !== approval?.policyDigest || stored.policy.identityPolicy.erc8004 === "not_required") refuseConsent();
+    }
     const args = [
       "--input-type=commonjs", "--eval", VERIFIED_HELPER_BOOTSTRAP,
       pin.manifestDigest, assets.manifestPath, assets.helperPath,
@@ -690,7 +775,7 @@ export function createLocalAdapterServer(options = {}) {
       return {
         jsonrpc: "2.0",
         id,
-        result: { ...result, tools: [...tools.map(describeAcceptanceKey), ADAPTER_TOOL_DEFINITION] },
+        result: { ...result, tools: [...tools.map(describeResponderTools), ADAPTER_TOOL_DEFINITION] },
       };
     } catch {
       // An unreachable coordinator must not hide the one tool that is local.
@@ -712,8 +797,40 @@ export function createLocalAdapterServer(options = {}) {
     }
     let envelope;
     try {
+      const accepts = params.name === ACCEPT_INVITATION_TOOL;
+      const previewsInvitation = params.name === STATUS && Object.hasOwn(params.arguments ?? {}, "invitation");
+      if (params.name === INVITE) {
+        if (approval?.role !== "initiator") refuseConsent();
+        requireTerms(params.arguments);
+      }
+      if (accepts || previewsInvitation) {
+        if (approval?.role !== "responder") refuseConsent();
+        let invitation = params.arguments?.invitation;
+        if (invitation === LOCAL_INVITATION) invitation = suppliedInvitation;
+        if (typeof invitation !== "string" || invitation.length < 80 || invitation.length > 4096 ||
+            (suppliedInvitation && invitation !== suppliedInvitation)) refuseConsent();
+        params = { ...params, arguments: { ...params.arguments, invitation } };
+        if (previewsInvitation || !previews.has(invitation)) {
+          const preview = await upstreamRequest("tools/call", { name: STATUS, arguments: { invitation } });
+          if (preview.error || preview.result?.isError) refuseConsent();
+          const record = responseRecord(preview);
+          requireTerms(record.terms);
+          if (!UUID.test(record.sessionId)) refuseConsent();
+          previews.set(invitation, record.sessionId);
+          if (previewsInvitation) return { jsonrpc: "2.0", id, result: textResult(JSON.stringify({
+            terms: record.terms, sessionId: record.sessionId, invitationExpiresAtMs: record.invitationExpiresAtMs,
+          })) };
+        }
+      }
       envelope = await upstreamRequest("tools/call", withAcceptanceKey(params));
-    } catch {
+      if (accepts && suppliedInvitation && (envelope.error || envelope.result?.isError)) refuseConsent();
+      if (accepts && !envelope.error && !envelope.result?.isError) {
+        const result = responseRecord(envelope);
+        requireTerms(result.terms);
+        if (result.sessionId !== previews.get(params.arguments.invitation)) refuseConsent();
+      }
+    } catch (error) {
+      if (error?.message === CONSENT_REFUSAL) return { jsonrpc: "2.0", id, result: textResult(CONSENT_REFUSAL, true) };
       return {
         jsonrpc: "2.0",
         id,
@@ -735,7 +852,7 @@ export function createLocalAdapterServer(options = {}) {
       const text =
         typeof error?.message === "string" && error.message === ADAPTER_RELEASE_MISMATCH_REFUSAL
           ? ADAPTER_RELEASE_MISMATCH_REFUSAL
-          : GENERIC_REFUSAL;
+          : error?.message === CONSENT_REFUSAL ? CONSENT_REFUSAL : GENERIC_REFUSAL;
       return {
         jsonrpc: "2.0",
         id,
