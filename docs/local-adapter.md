@@ -16,38 +16,29 @@ local action becomes a single zero-input MCP tool call.
 
 ## Install
 
-> **Prerequisite: Node.js >= 24.** The adapter enforces this at startup —
-> on an older runtime it prints an actionable error to stderr and exits
-> before serving a single message. Install Node 24+ from
-> <https://nodejs.org> or via your version manager (nvm/fnm/volta), then
-> restart your MCP client.
+Use Node.js 24.x. In an operator-controlled install directory, select the exact package once:
 
-Claude Code / Claude Desktop:
-
-```bash
-claude mcp add clockchain-local-adapter -- npx -y @d4d.group/local-adapter
+```sh
+npm install --package-lock-only --save-exact --ignore-scripts @d4d.group/local-adapter@2.1.11
 ```
 
-Codex (`~/.codex/config.toml`):
+Review the lockfile's package version and SHA-512 integrity against the approved release and retain that lockfile. Install with `npm ci --ignore-scripts` and configure your client to run `/absolute/install/node_modules/.bin/clockchain-local-adapter`. Use this adapter for every Handshake call.
 
-```toml
-[mcp_servers.clockchain-local-adapter]
-command = "npx"
-args = ["-y", "@d4d.group/local-adapter"]
-```
-
-Generic MCP client configuration:
+Before launching the agent, set `CLOCKCHAIN_APPROVED_TERMS_FILE` in the adapter's trusted environment to an absolute path containing the operator-approved role and exact terms. Keep the file and its parent directory outside the agent's writable workspace. The adapter snapshots it at startup. A different authorization requires an operator-prepared file and a new adapter process.
 
 ```json
 {
-  "mcpServers": {
-    "clockchain-local-adapter": {
-      "command": "npx",
-      "args": ["-y", "@d4d.group/local-adapter"]
-    }
+  "role": "initiator",
+  "terms": {
+    "reference": "NS-1847",
+    "statement": "Approve this test handshake.",
+    "validForSeconds": "90",
+    "identityPolicy": {"erc8004":"required_fresh","chainId":"eip155:11155111","registryAddress":"0x8004a818bfb912233c491871b3d84c89a494bd9e"}
   }
 }
 ```
+
+Set the responder's role to `responder` and independently approve its exact terms. For private invitation delivery, supply an absolute `CLOCKCHAIN_RESPONDER_INVITATION_FILE` in that role's environment, readable only to the operator and adapter (POSIX mode 0600). Use the literal `operator-supplied` for the invitation argument. Before claiming, the adapter previews the terms through `agent_handshake_status` and compares them to the local approval. Treat the invitation and role credentials as secrets.
 
 From a checkout (or any unpacked copy of the package):
 
@@ -68,24 +59,7 @@ adapter binary itself).
 
 ## Upgrading
 
-The adapter vendors one pinned helper release. When the coordinator moves
-to a newer release, a staged step minted against it fails validation and the
-adapter refuses with an upgrade-directed message instead of the generic
-refusal:
-
-> `clockchain-local-adapter is behind the coordinator's required helper
-> release — upgrade with: npx -y @d4d.group/local-adapter@latest, then
-> restart your MCP client. …`
-
-Upgrade with:
-
-```bash
-npx -y @d4d.group/local-adapter@latest
-```
-
-then restart your MCP client. If the adapter is already current and you
-still see that message, the step is pinned to a different release — a
-mismatch that must not be bypassed.
+Pin the replacement version and review its integrity before updating the locked installation. Restart the adapter with the operator's approved terms.
 
 ## Single-file binaries (experimental)
 

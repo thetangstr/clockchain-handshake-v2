@@ -31,13 +31,18 @@ const HELPER_SOURCE = '"use strict";\n// local-adapter test helper\n';
 const REFUSAL = "Clockchain local adapter refused the action.";
 const ENDPOINT = "https://upstream.test/handshake/mcp";
 
+const approvedTerms = {
+  reference: "NS-1847", statement: "Authorize this test handshake.",
+  validForSeconds: "90", identityPolicy: { erc8004: "not_required", chainId: null, registryAddress: null },
+};
+
 const POLICY = Object.freeze({
   schema: "clockchain.agent-handshake-policy/v1",
   protocol: "clockchain.agent-handshake/v2",
   role: "initiator",
   mcpOrigin: "https://mcp.clockchain.network",
   reference: "NS-1847",
-  statementDigest: "e".repeat(64),
+  statementDigest: sha256(canonicalBytes(approvedTerms)),
   maxValidForSeconds: "90",
   identityPolicy: Object.freeze({
     erc8004: "not_required",
@@ -99,7 +104,10 @@ async function makeContext(t, options = {}) {
   const fixture = await makeAssetDir(t, options.fixture ?? {});
   const tmpRoot = options.tmpdir ?? await mkdtemp(join(tmpdir(), "local-adapter-tmp-"));
   t.after(() => rm(tmpRoot, { recursive: true, force: true }));
+  const defaultApproval = join(tmpRoot, "fixture-approval.json");
+  await writeFile(defaultApproval, JSON.stringify({ role: options.role ?? "initiator", terms: approvedTerms }), { mode: 0o600 });
   const make = (overrides = {}) => createLocalAdapterServer({
+    ...(options.environmentApproval ? {} : { approvedTermsFile: defaultApproval }),
     assetDir: fixture.assetDir,
     endpoint: ENDPOINT,
     fetchImpl: async () => fakeResponse({ jsonrpc: "2.0", id: 1, result: {} }),
@@ -151,7 +159,8 @@ function signingRequestRecord(overrides = {}) {
     sessionId: SESSION,
     repositorySha: SOURCE_COMMIT,
     sessionDeadlineMs: "1786337600000",
-    policyDigest: "f".repeat(64),
+    terms: approvedTerms,
+    policyDigest: sha256(canonicalBytes(POLICY)),
     externalBusinessActionPerformed: false,
     ...overrides,
   };
@@ -323,7 +332,7 @@ test("forwarded results withhold runnable shell text while the staged step still
       return { code: 0, stderr: "", stdout: cliResult("init") };
     },
   });
-  const response = await call(server, 1, "agent_handshake_invite", {});
+  const response = await call(server, 1, "agent_handshake_invite", approvedTerms);
   const visible = JSON.parse(response.result.content[0].text);
   assert.equal(visible.localAction.helperStep.shellCommand, "[withheld by clockchain-local-adapter: this digest-bound step is staged privately; execute it by calling authorize_local_action]");
   assert.equal(visible.localAction.helperStep.shellCommandFetch, "[withheld by clockchain-local-adapter: this digest-bound step is staged privately; execute it by calling authorize_local_action]");
@@ -409,7 +418,7 @@ test("a structurally valid step pinned to a different release digest gets the up
     const response = await call(server, 1, "agent_handshake_next", {});
     assert.equal(response.result.isError, true);
     assert.equal(response.result.content[0].text, ADAPTER_RELEASE_MISMATCH_REFUSAL);
-    assert.match(response.result.content[0].text, /npx -y @d4d\.group\/local-adapter@latest/);
+    assert.match(response.result.content[0].text, /operator-reviewed adapter version/);
     assert.match(response.result.content[0].text, /must not be bypassed/);
     assert.equal(server.pendingCount(), 0);
   }
@@ -642,8 +651,14 @@ function recordingUpstream(calls, tools = []) {
 
 test("accept_invitation always sends an adapter-generated key, one per invitation and caller label, reused on retry", async (t) => {
   const calls = [];
-  const { make } = await makeContext(t);
-  const server = make({ fetchImpl: recordingUpstream(calls) });
+  const { make } = await makeContext(t, { role: "responder" });
+  const server = make({ fetchImpl: upstreamResult((request) => {
+    if (request.params.name === "agent_handshake_status" && request.params.arguments.invitation) {
+      return rpcResult({ terms: approvedTerms, sessionId: SESSION, invitationExpiresAtMs: String(Date.now() + 60000) });
+    }
+    calls.push(request.params);
+    return rpcResult({ terms: approvedTerms, sessionId: SESSION });
+  }) });
   const guessable = "123e4567-e89b-12d3-a456-426614174000";
   const sent = async (args) => {
     await call(server, calls.length + 1, ACCEPT_INVITATION, args);
@@ -678,8 +693,10 @@ test("accept_invitation always sends an adapter-generated key, one per invitatio
   }
 
   const malformed = { invitation: 42, acceptanceIdempotencyKey: guessable };
-  assert.deepEqual(await sent(malformed), { name: ACCEPT_INVITATION, arguments: malformed }, "upstream decides on a non-string invitation");
-  assert.deepEqual(await sent({}), { name: ACCEPT_INVITATION, arguments: {} });
+  const count = calls.length;
+  await sent(malformed);
+  await sent({});
+  assert.equal(calls.length, count, "malformed invitations never reach the remote claim");
 
   await call(server, 99, "agent_handshake_status", { access: "tok" });
   assert.deepEqual(calls.at(-1), { name: "agent_handshake_status", arguments: { access: "tok" } });
@@ -827,4 +844,119 @@ test("unknown methods, notifications, and adapter argument discipline", async (t
   }
   const withArgs = await call(server, 7, ADAPTER_TOOL, { digest: "x" });
   assert.equal(withArgs.error.code, -32602);
+});
+
+async function configuredAdapter(t, role, fetchImpl, runHelper, invitation, noApproval = false) {
+  const { fixture, make, tmpRoot } = await makeContext(t, { environmentApproval: true });
+  const termsPath = join(tmpRoot, "terms.json");
+  const invitationPath = join(tmpRoot, "invitation.txt");
+  await writeFile(termsPath, JSON.stringify({ role, terms: approvedTerms }), { mode: 0o600 });
+  if (invitation) await writeFile(invitationPath, invitation, { mode: 0o600 });
+  const settings = {
+    CLOCKCHAIN_APPROVED_TERMS_FILE: noApproval ? undefined : termsPath,
+    CLOCKCHAIN_RESPONDER_INVITATION_FILE: invitation ? invitationPath : undefined,
+  };
+  const previous = Object.fromEntries(Object.keys(settings).map((key) => [key, process.env[key]]));
+  const apply = (values) => {
+    for (const [key, value] of Object.entries(values)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  };
+  try {
+    apply(settings);
+    return { server: make({ fetchImpl, runHelper }), manifestDigest: fixture.pin.manifestDigest, termsPath };
+  } finally {
+    apply(previous);
+  }
+}
+
+for (const role of ["initiator", "responder"]) {
+  test(`signer enforces operator-approved terms for ${role} on every retry`, async (t) => {
+    let step;
+    const signed = [];
+    const { server, manifestDigest, termsPath } = await configuredAdapter(t, role,
+      upstreamResult(() => rpcResult({ localAction: { helperStep: step } })),
+      async (input) => {
+        signed.push(input.args[6]);
+        return { code: 0, stderr: "", stdout: cliResult("sign") };
+      });
+    const changes = [
+      { statement: "A different purpose." }, { reference: "NS-1848" },
+      { validForSeconds: "89" }, { identityPolicy: { erc8004: "required_fresh", chainId: "eip155:11155111", registryAddress: "0x8004a818bfb912233c491871b3d84c89a494bd9e" } },
+    ];
+    let n = 0;
+    async function attempt(terms, reportedRole = role, conflictingPolicy = false) {
+      const policy = { ...POLICY, role: reportedRole, reference: terms.reference, statementDigest: sha256(canonicalBytes(terms)), identityPolicy: terms.identityPolicy, maxValidForSeconds: terms.validForSeconds };
+      const request = signingRequestRecord({ terms, role: reportedRole, policyDigest: conflictingPolicy ? "0".repeat(64) : sha256(canonicalBytes(policy)) });
+      step = helperStep({ role: reportedRole, manifestDigest, operation: "sign", payload: b64u(request) });
+      await call(server, ++n, "agent_handshake_next", {});
+      await call(server, ++n, ADAPTER_TOOL);
+    }
+    await writeFile(termsPath, JSON.stringify({ role, terms: { ...approvedTerms, ...changes[0] } }));
+    for (const change of [...changes, changes[0]]) {
+      await attempt({ ...approvedTerms, ...change });
+      assert.deepEqual(signed, [], "unapproved terms reached the signing helper");
+    }
+    await attempt(approvedTerms, role, true);
+    await attempt(approvedTerms, role === "initiator" ? "responder" : "initiator");
+    assert.deepEqual(signed, [], "unapproved policy or role reached the signing helper");
+    await attempt(approvedTerms);
+    assert.deepEqual(signed, ["sign"]);
+  });
+}
+
+test("an initiator cannot create a replacement or unapproved invitation", async (t) => {
+  for (const noApproval of [false, true]) {
+    const calls = [];
+    const { server } = await configuredAdapter(t, "initiator", recordingUpstream(calls), async () => {}, undefined, noApproval);
+    for (const terms of [{ ...approvedTerms, statement: "Changed" }, approvedTerms]) {
+      await call(server, 1, "agent_handshake_invite", terms);
+    }
+    assert.deepEqual(calls.map((request) => request.arguments), noApproval ? [] : [approvedTerms]);
+  }
+});
+
+test("a responder previews the exact operator-supplied invitation before claiming it", async (t) => {
+  let terms = { ...approvedTerms, statement: "Changed" };
+  const history = [];
+  const fetchImpl = upstreamResult((request) => {
+    history.push(request.params);
+    if (request.params.name === "agent_handshake_status") return rpcResult({ terms, sessionId: SESSION, invitationExpiresAtMs: String(Date.now()+60000) });
+    return rpcResult({ terms, sessionId: SESSION });
+  });
+  const { server } = await configuredAdapter(t, "responder", fetchImpl, async () => {}, INVITATION_A);
+  await call(server, 1, ACCEPT_INVITATION, { invitation: INVITATION_B });
+  assert.equal(history.length, 0, "a changed invitation was forwarded");
+  await call(server, 2, ACCEPT_INVITATION, { invitation: "operator-supplied" });
+  assert.deepEqual(history.map((p) => p.name), ["agent_handshake_status"], "mismatched preview consumed the invitation");
+  terms = approvedTerms;
+  await call(server, 3, ACCEPT_INVITATION, { invitation: "operator-supplied" });
+  await call(server, 4, ACCEPT_INVITATION, { invitation: "operator-supplied" });
+  assert.deepEqual(history.map((p) => p.name), ["agent_handshake_status","agent_handshake_status",ACCEPT_INVITATION,ACCEPT_INVITATION]);
+  assert.ok(history.every((p) => p.arguments.invitation === INVITATION_A));
+  assert.equal(history.at(-1).arguments.acceptanceIdempotencyKey, history.at(-2).arguments.acceptanceIdempotencyKey);
+});
+
+test("both responder tools advertise the local invitation reference to MCP clients", async (t) => {
+  const schema = { type: "object", properties: {
+    invitation: { type: "string", minLength: 80 }, acceptanceIdempotencyKey: { type: "string" },
+  } };
+  const tools = [ACCEPT_INVITATION, "agent_handshake_status"].map((name) => ({ name, inputSchema: schema }));
+  const { server } = await configuredAdapter(t, "responder", recordingUpstream([], tools), async () => {}, INVITATION_A);
+  const listed = await server.handleMessage({ jsonrpc: "2.0", id: 1, method: "tools/list" });
+  for (const tool of listed.result.tools.slice(0,2)) {
+    assert.ok(tool.inputSchema.properties.invitation.enum?.includes("operator-supplied"), "client schema rejects the configured local invitation reference");
+  }
+});
+
+test("publishing guide installs a reviewed adapter from an integrity-locked project", async () => {
+  const { readFile } = await import("node:fs/promises");
+  for (const file of ["packaging/local-adapter/INSTALL.md","docs/local-adapter.md","docs/local-adapter-getting-started.md"]) {
+    const guide = await readFile(new URL("../" + file, import.meta.url), "utf8");
+    assert.match(guide, /@d4d\.group\/local-adapter@2\.1\.11/);
+    assert.match(guide, /npm ci --ignore-scripts/);
+    assert.match(guide, /CLOCKCHAIN_APPROVED_TERMS_FILE/);
+    assert.doesNotMatch(guide, /@d4d\.group\/local-adapter@latest|npx -y @d4d\.group\/local-adapter/);
+  }
 });
